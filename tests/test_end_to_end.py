@@ -365,3 +365,70 @@ def test_agent_ema_target_networks() -> None:
     for p_on, p_t in zip(agent3.backbone.parameters(), agent3.target_backbone.parameters()):
         assert torch.allclose(p_on, p_t)
 
+
+def test_arena_mode_phase_schedule_and_4_seed_cotraining(tmp_path) -> None:
+    """Verifies 4-seed Arena Mode phase permutations (all 12 directed pairs in 6 rounds) and actor/disciple co-training."""
+    import json
+    from experiments.train_ant_brl import generate_arena_phase_schedule
+
+    seeds = [42, 43, 44, 45]
+    schedule = generate_arena_phase_schedule(seeds)
+    assert len(schedule) == 6
+    # Round 1 pairs (42 -> 44) and (43 -> 45)
+    assert schedule[0] == [(42, 44), (43, 45)]
+    assert schedule[1] == [(44, 42), (45, 43)]
+
+    directed_pairs = set()
+    actor_counts = {s: 0 for s in seeds}
+    disciple_counts = {s: 0 for s in seeds}
+    for rnd in schedule:
+        assert len(rnd) == 2
+        active_in_round = set()
+        for actor_s, disc_s in rnd:
+            assert disc_s is not None and actor_s != disc_s
+            active_in_round.add(actor_s)
+            active_in_round.add(disc_s)
+            directed_pairs.add((actor_s, disc_s))
+            actor_counts[actor_s] += 1
+            disciple_counts[disc_s] += 1
+        assert active_in_round == set(seeds)
+
+    # All 4 * 3 = 12 ordered (actor, disciple) pairs covered in 1 Phase
+    assert len(directed_pairs) == 12
+    for s in seeds:
+        assert actor_counts[s] == 3
+        assert disciple_counts[s] == 3
+
+    out_dir = tmp_path / "arena_4seed_test"
+    res = run_train_main(
+        [
+            "--config", "config/default_config.yaml",
+            "--seeds", "4",
+            "--episodes", "6",
+            "--max-steps", "10",
+            "--n-sim", "4",
+            "--arena-mode",
+            "--arena-episodes-per-match", "1",
+            "--output-dir", str(out_dir),
+        ]
+    )
+    assert len(res["seeds"]) == 4
+    for s_res in res["seeds"]:
+        assert s_res["arena_mode"] is True
+        assert s_res["completed_episodes"] == 6
+        assert s_res["total_env_steps"] == 60
+        roles = [ep["role"] for ep in s_res["episodes"]]
+        assert roles.count("actor") == 3
+        assert roles.count("disciple") == 3
+        partners_as_actor = {ep["partner_seed"] for ep in s_res["episodes"] if ep["role"] == "actor"}
+        partners_as_disc = {ep["partner_seed"] for ep in s_res["episodes"] if ep["role"] == "disciple"}
+        expected_others = set(seeds) - {s_res["seed"]}
+        assert partners_as_actor == expected_others
+        assert partners_as_disc == expected_others
+
+        jsonl_f = out_dir / "logs" / f"seed_{s_res['seed']}_progress.jsonl"
+        assert jsonl_f.exists()
+        lines = [json.loads(line) for line in jsonl_f.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(lines) == 6
+        assert [rec["episode"] for rec in lines] == [1, 2, 3, 4, 5, 6]
+

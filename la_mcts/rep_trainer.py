@@ -191,6 +191,9 @@ class ModelRepresentationTrainer(nn.Module):
         c_reg: float = 1e-4,
         target_backbone: Optional[SelfAttentionBackbone] = None,
         target_projector: Optional[nn.Module] = None,
+        target_critic_head: Optional[SupportCriticHead] = None,
+        gamma: float = 0.99,
+        q_advantage_weight: float = 2.0,
         min_policy_std_target: float = 0.22,
         lambda_peak_ent: float = 0.15,
         peak_entropy_floor_ratio: float = 0.70,
@@ -256,6 +259,7 @@ class ModelRepresentationTrainer(nn.Module):
             active_dims = float(actor_head.action_dim)
         loss_r = torch.tensor(0.0, device=obs_seq.device, dtype=obs_seq.dtype)
         loss_rep = torch.tensor(0.0, device=obs_seq.device, dtype=obs_seq.dtype)
+        z_list = [z_hat]
         cum_list = [cum_hat]
 
         for k in range(1, unroll_k + 1):
@@ -263,6 +267,7 @@ class ModelRepresentationTrainer(nn.Module):
             # MuZero / EfficientZero 0.5 gradient scaling across unroll steps
             z_hat = 0.5 * z_hat + 0.5 * z_hat.detach()
             cum_hat = combine_cumulative_rep(z_hat, cum_hat, alpha=self.latent_ema_decay)
+            z_list.append(z_hat)
             cum_list.append(cum_hat)
 
             z_target_k = z_target_seq[:, k - 1, :]
@@ -274,6 +279,8 @@ class ModelRepresentationTrainer(nn.Module):
             )
 
         n_steps = unroll_k + 1
+        z_seq = torch.stack(z_list, dim=1)  # (B, K+1, D)
+        z_flat = z_seq.reshape(bsz * n_steps, -1)
         cum_seq = torch.stack(cum_list, dim=1)  # (B, K+1, D)
         cum_flat = cum_seq.reshape(bsz * n_steps, -1)
         target_v_flat = target_value_seq[:, :n_steps].reshape(bsz * n_steps)
@@ -306,6 +313,83 @@ class ModelRepresentationTrainer(nn.Module):
         samples_flat = mcts_policy_samples[:, :n_steps].reshape(
             bsz * n_steps, mcts_policy_samples.size(2), mcts_policy_samples.size(3)
         )
+        weights_seq = mcts_policy_weights[:, :n_steps]
+
+        # Off-policy Actor-Critic Q-advantage weighting for offline ("disciple") steps
+        # where MCTS tree search was not run by the learning agent (all K_act candidate rows hold a_beh).
+        k_act_cand = samples_flat.size(1)
+        if k_act_cand >= 2:
+            cand_spread = (
+                (samples_flat[:, 1:, :] - samples_flat[:, :1, :])
+                .abs()
+                .amax(dim=(-2, -1))
+            )
+            is_offline_flat = cand_spread <= 1e-6
+            if bool(is_offline_flat.any()):
+                with torch.no_grad():
+                    off_idx = torch.nonzero(is_offline_flat, as_tuple=False).squeeze(-1)
+                    m_off = int(off_idx.numel())
+                    z_off = z_flat[off_idx].detach()
+                    cum_off = cum_flat[off_idx].detach()
+                    mask_off = (
+                        mask_flat[off_idx]
+                        if (mask_flat is not None and mask_flat.dim() == 2)
+                        else mask_flat
+                    )
+                    kin_off = (
+                        kin_flat[off_idx]
+                        if (kin_flat is not None and kin_flat.dim() == 3)
+                        else kin_flat
+                    )
+                    a_beh = samples_flat[off_idx, 0:1, :]  # (M, 1, N)
+                    a_own, _ = actor_head.sample_actions(
+                        cum_off,
+                        k_act=k_act_cand - 1,
+                        temperature=1.0,
+                        action_mask=mask_off,
+                        limb_kinematics=kin_off,
+                    )
+                    if a_own.dim() == 2:
+                        a_own = a_own.unsqueeze(1)
+                    cand_actions = torch.cat([a_beh, a_own], dim=1)  # (M, K_act, N)
+
+                    z_off_exp = (
+                        z_off.unsqueeze(1)
+                        .expand(m_off, k_act_cand, -1)
+                        .reshape(m_off * k_act_cand, -1)
+                    )
+                    cum_off_exp = (
+                        cum_off.unsqueeze(1)
+                        .expand(m_off, k_act_cand, -1)
+                        .reshape(m_off * k_act_cand, -1)
+                    )
+                    a_cand_flat = cand_actions.reshape(m_off * k_act_cand, -1)
+                    z_next_pred, r_pred = self.forward(z_off_exp, a_cand_flat)
+                    cum_next_pred = combine_cumulative_rep(
+                        z_next_pred, cum_off_exp, alpha=self.latent_ema_decay
+                    )
+                    eval_critic = (
+                        target_critic_head
+                        if target_critic_head is not None
+                        else critic_head
+                    )
+                    v_next_pred = eval_critic(cum_next_pred).squeeze(-1)
+                    q_cand = (
+                        r_pred.squeeze(-1) + float(gamma) * v_next_pred
+                    ).view(m_off, k_act_cand)
+                    # Anchor slot 0 (executed behavior action) with empirical n-step TD target G_t
+                    q_cand[:, 0] = 0.5 * target_v_flat[off_idx] + 0.5 * q_cand[:, 0]
+                    v_base = eval_critic(cum_off).squeeze(-1).unsqueeze(-1)
+                    q_std = q_cand.std(dim=-1, keepdim=True).clamp_min(0.1)
+                    adv_norm = (q_cand - v_base) / q_std
+                    w_off = F.softmax(float(q_advantage_weight) * adv_norm, dim=-1)
+
+                    samples_flat = samples_flat.clone()
+                    samples_flat[off_idx] = cand_actions
+                    weights_flat = weights_seq.reshape(bsz * n_steps, k_act_cand).clone()
+                    weights_flat[off_idx] = w_off
+                    weights_seq = weights_flat.view(bsz, n_steps, k_act_cand)
+
         log_probs_flat, policy_entropy, peak_entropy, mean_policy_std, mu_flat = (
             actor_head.compute_log_prob_pre_tanh_and_entropy(
                 cum_flat,
@@ -316,7 +400,6 @@ class ModelRepresentationTrainer(nn.Module):
             )
         )
         log_probs_seq = log_probs_flat.view(bsz, n_steps, -1)
-        weights_seq = mcts_policy_weights[:, :n_steps]
         loss_p = (
             -torch.sum(weights_seq * log_probs_seq, dim=-1) / active_dims
         ).mean(dim=0).sum()

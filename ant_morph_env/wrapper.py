@@ -61,6 +61,12 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         pure_vel_min_threshold: float = 0.0,
         pure_vel_start_return_ref: float = 1000.0,
         pure_vel_end_return_ref: float = 3000.0,
+        random_leg_count: bool = False,
+        train_num_legs_min: int = 3,
+        train_num_legs_max: int = 5,
+        random_leg_angles: bool = False,
+        leg_sector_margin: float = 0.08,
+        random_spawn_yaw: bool = False,
     ) -> None:
         self.env_id = env_id
         if env is None:
@@ -110,6 +116,14 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         self.pure_vel_end_return_ref = max(
             self.pure_vel_start_return_ref + 1e-6, float(pure_vel_end_return_ref)
         )
+        self.random_leg_count = bool(random_leg_count)
+        self.train_num_legs_min = int(np.clip(train_num_legs_min, 3, 6))
+        self.train_num_legs_max = int(
+            np.clip(max(self.train_num_legs_min, train_num_legs_max), 3, 6)
+        )
+        self.random_leg_angles = bool(random_leg_angles)
+        self.leg_sector_margin = float(np.clip(leg_sector_margin, 0.0, 0.45))
+        self.random_spawn_yaw = bool(random_spawn_yaw)
         self._recent_step_vels: Deque[float] = deque(maxlen=self.stationary_vel_window)
         self._recent_ep_returns: Deque[float] = deque(maxlen=20)
         self._recent_ep_velocities: Deque[float] = self._recent_ep_returns
@@ -133,6 +147,7 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         self.last_xml_num_legs = -1
         self.current_leg_angles: Optional[Tuple[float, ...]] = None
         self.last_xml_leg_angles: Optional[Tuple[float, ...]] = None
+        self.current_spawn_yaw: float = 0.0
 
         # Compile initial model so hfield and nominal constants are captured
         self._rebuild_xml_model(self.current_tweak, self.current_num_legs, leg_angles=None)
@@ -597,6 +612,65 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
             terminated_unhealthy=terminated_unhealthy,
         )
 
+    def _sample_training_morphology(
+        self, opts: Dict[str, Any]
+    ) -> Tuple[int, Optional[Tuple[float, ...]]]:
+        """Resolves or randomly samples (num_legs, leg_angles) for the episode."""
+        if "num_legs" in opts and opts["num_legs"] is not None:
+            req_legs = int(opts["num_legs"])
+        elif not self._eval_mode and self.random_leg_count:
+            req_legs = int(
+                self._rng.integers(self.train_num_legs_min, self.train_num_legs_max + 1)
+            )
+        else:
+            req_legs = int(self.default_num_legs)
+        if req_legs not in (3, 4, 5, 6):
+            req_legs = 4
+
+        raw_angles = opts.get("leg_angles")
+        if raw_angles is not None:
+            leg_angles: Optional[Tuple[float, ...]] = tuple(
+                float(a) for a in raw_angles
+            )
+        elif not self._eval_mode and self.random_leg_angles:
+            sector_width = (2.0 * math.pi) / float(req_legs)
+            margin = float(np.clip(self.leg_sector_margin, 0.0, 0.45)) * sector_width
+            sector_angles = [
+                float(
+                    self._rng.uniform(
+                        k * sector_width + margin, (k + 1) * sector_width - margin
+                    )
+                )
+                for k in range(req_legs)
+            ]
+            leg_angles = tuple(float(a) for a in self._rng.permutation(sector_angles))
+        else:
+            leg_angles = None
+        return req_legs, leg_angles
+
+    def _apply_spawn_yaw(self, yaw_rad: float) -> None:
+        """Rotates the torso quaternion around the vertical Z-axis by yaw_rad in [0, 2*pi)."""
+        self.current_spawn_yaw = float(yaw_rad) % (2.0 * math.pi)
+        if abs(self.current_spawn_yaw) <= 1e-9 or self.mj_data.qpos.shape[0] < 7:
+            return
+        half = 0.5 * self.current_spawn_yaw
+        c = math.cos(half)
+        s = math.sin(half)
+        w0, x0, y0, z0 = (
+            float(self.mj_data.qpos[3]),
+            float(self.mj_data.qpos[4]),
+            float(self.mj_data.qpos[5]),
+            float(self.mj_data.qpos[6]),
+        )
+        # Quaternion product q_yaw * q_init where q_yaw = (cos(yaw/2), 0, 0, sin(yaw/2))
+        self.mj_data.qpos[3] = c * w0 - s * z0
+        self.mj_data.qpos[4] = c * x0 - s * y0
+        self.mj_data.qpos[5] = c * y0 + s * x0
+        self.mj_data.qpos[6] = c * z0 + s * w0
+        q_norm = float(np.linalg.norm(self.mj_data.qpos[3:7]))
+        if q_norm > 1e-8:
+            self.mj_data.qpos[3:7] /= q_norm
+
     def reset(
         self,
         *,
@@ -617,14 +691,7 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
                 w_in = np.pad(w_in, (0, 18 - w_in.shape[0]))
             self.current_tweak = np.clip(w_in[:18], 0.0, 1000.0)
 
-        req_legs = int(opts.get("num_legs", self.default_num_legs))
-        if req_legs not in (3, 4, 5, 6):
-            req_legs = 4
-        self.current_num_legs = req_legs
-        raw_angles = opts.get("leg_angles")
-        self.current_leg_angles = (
-            tuple(float(a) for a in raw_angles) if raw_angles is not None else None
-        )
+        self.current_num_legs, self.current_leg_angles = self._sample_training_morphology(opts)
 
         # Reset perception distortion filter with true leg scales and tweak vector
         true_scales = np.array(
@@ -656,9 +723,19 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
 
         self._apply_runtime_physics(self.current_tweak)
 
+        if "spawn_yaw" in opts and opts["spawn_yaw"] is not None:
+            spawn_yaw = float(opts["spawn_yaw"])
+        elif not self._eval_mode and self.random_spawn_yaw:
+            spawn_yaw = float(self._rng.uniform(0.0, 2.0 * math.pi))
+        else:
+            spawn_yaw = 0.0
+
         obs, info = self.env.reset(seed=seed)
-        # Re-ensure mj_setConst and mj_forward after Gymnasium reset sets qpos/qvel
-        mujoco.mj_setConst(self.mj_model, self.mj_data)
+        if spawn_yaw != 0.0:
+            self._apply_spawn_yaw(spawn_yaw)
+        else:
+            self.current_spawn_yaw = 0.0
+        # Recompute forward kinematics after Gymnasium reset (and optional spawn yaw) sets qpos/qvel
         mujoco.mj_forward(self.mj_model, self.mj_data)
 
         self._ou_wind_state[:] = 0.0
@@ -690,6 +767,8 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         info["true_limb_kinematics"] = true_kinematics
         info["perceived_limb_kinematics"] = perc_kinematics
         info["num_legs"] = self.current_num_legs
+        info["leg_angles"] = self.current_leg_angles
+        info["spawn_yaw"] = float(self.current_spawn_yaw)
         return obs_distorted, info
 
     def step(
@@ -939,6 +1018,8 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
             "perceived_leg_scales": np.asarray(self.perception_filter.perceived_leg_scales, dtype=np.float32),
             "perception_metrics": perc_metrics,
             "num_legs": int(self.current_num_legs),
+            "leg_angles": self.current_leg_angles,
+            "spawn_yaw": float(self.current_spawn_yaw),
             "action_smoothness_coef": float(cur_smooth_coef),
             "action_ema_alpha": float(eff_ema_alpha),
         }

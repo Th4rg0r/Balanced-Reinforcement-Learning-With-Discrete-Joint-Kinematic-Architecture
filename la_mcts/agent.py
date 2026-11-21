@@ -154,8 +154,9 @@ class TrajectoryReplayBuffer:
         ctx_batch = []
         mask_batch = []
         hist_batch = []
-        kin_batch = []
-        kin_shape: Optional[Tuple[int, ...]] = None
+        kin_seqs: List[List[np.ndarray]] = []
+        kin_feat_dim: Optional[int] = None
+        max_limbs_batch = 0
         kin_valid = True
         refs: List[Tuple[EpisodeTrajectory, int]] = []
 
@@ -173,7 +174,7 @@ class TrajectoryReplayBuffer:
             samp_seq = []
             w_seq = []
             hist_seq = []
-            kin_seq = []
+            kin_seq: List[np.ndarray] = []
 
             for k in range(K + 1):
                 step = min(start + k, T - 1)
@@ -201,11 +202,15 @@ class TrajectoryReplayBuffer:
                     kin_valid = False
                 else:
                     arr_k = np.asarray(step_kin, dtype=np.float32)
-                    if kin_shape is None:
-                        kin_shape = arr_k.shape
-                    elif arr_k.shape != kin_shape:
+                    if arr_k.ndim != 2:
                         kin_valid = False
-                    kin_seq.append(arr_k)
+                    else:
+                        if kin_feat_dim is None:
+                            kin_feat_dim = int(arr_k.shape[1])
+                        elif int(arr_k.shape[1]) != kin_feat_dim:
+                            kin_valid = False
+                        max_limbs_batch = max(max_limbs_batch, int(arr_k.shape[0]))
+                        kin_seq.append(arr_k)
 
                 if k < K:
                     if start + k < T:
@@ -225,13 +230,27 @@ class TrajectoryReplayBuffer:
             mask_batch.append(traj.action_mask)
             hist_batch.append(np.stack(hist_seq, axis=0))
             if kin_valid:
-                kin_batch.append(np.stack(kin_seq, axis=0))
+                kin_seqs.append(kin_seq)
 
-        kin_tensor = (
-            torch.as_tensor(np.stack(kin_batch), dtype=torch.float32, device=device)
-            if (kin_valid and len(kin_batch) == len(traj_indices))
-            else None
-        )
+        kin_tensor: Optional[torch.Tensor] = None
+        if (
+            kin_valid
+            and len(kin_seqs) == len(traj_indices)
+            and max_limbs_batch > 0
+            and kin_feat_dim is not None
+        ):
+            kin_batch = []
+            for seq in kin_seqs:
+                padded_seq = []
+                for arr_k in seq:
+                    if arr_k.shape[0] < max_limbs_batch:
+                        pad_rows = max_limbs_batch - arr_k.shape[0]
+                        arr_k = np.pad(arr_k, ((0, pad_rows), (0, 0)))
+                    padded_seq.append(arr_k)
+                kin_batch.append(np.stack(padded_seq, axis=0))
+            kin_tensor = torch.as_tensor(
+                np.stack(kin_batch), dtype=torch.float32, device=device
+            )
 
         return (
             torch.as_tensor(np.stack(obs_batch), dtype=torch.float32, device=device),
@@ -1064,6 +1083,9 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             c_reg=self.cfg.c_reg,
             target_backbone=self.target_backbone,
             target_projector=self.target_projector,
+            target_critic_head=self.target_critic_head,
+            gamma=self.cfg.gamma,
+            q_advantage_weight=self.get_current_q_advantage_weight(),
             min_policy_std_target=self.get_current_std_target(),
             lambda_peak_ent=eff_lambda_peak_ent,
             peak_entropy_floor_ratio=eff_peak_floor_ratio,

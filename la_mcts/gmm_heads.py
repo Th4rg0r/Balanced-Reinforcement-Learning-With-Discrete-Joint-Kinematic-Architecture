@@ -287,6 +287,7 @@ class MorphologicalLimbHead(nn.Module):
         z_flat: torch.Tensor,
         query_geom: torch.Tensor,
         context_geom: Optional[torch.Tensor] = None,
+        limb_padding_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Runs Transformer Encoder over [global, context_limbs] and Decoder over query_limbs.
 
@@ -294,6 +295,7 @@ class MorphologicalLimbHead(nn.Module):
             z_flat: (B, latent_dim)
             query_geom: (B, N_query, 8)
             context_geom: (B, N_ctx, 8); defaults to query_geom when None.
+            limb_padding_mask: Optional bool tensor (B, N_ctx) where True indicates a padded limb slot.
         Returns:
             h: (B, N_query, hidden_dim)
         """
@@ -305,8 +307,14 @@ class MorphologicalLimbHead(nn.Module):
             e_ctx = self.kin_proj(context_geom) + self.limb_type_emb  # (B, N_ctx, D)
 
         enc_seq = torch.cat([e_global, e_ctx], dim=1)  # (B, 1 + N_ctx, D)
-        memory = self.encoder(enc_seq)
         bsz, n_query, _ = e_query.shape
+        enc_key_mask: Optional[torch.Tensor] = None
+        if limb_padding_mask is not None and bool(limb_padding_mask.any()):
+            global_valid = torch.zeros(
+                (bsz, 1), dtype=torch.bool, device=z_flat.device
+            )
+            enc_key_mask = torch.cat([global_valid, limb_padding_mask], dim=1)
+        memory = self.encoder(enc_seq, src_key_padding_mask=enc_key_mask)
         peak_pe = self.peak_pos_encoder(z_flat.device, z_flat.dtype)
         peak_exp = peak_pe.expand(bsz, self.num_peaks, n_query, self.hidden_dim)
         limb_exp = e_query.unsqueeze(1).expand(bsz, self.num_peaks, n_query, self.hidden_dim)
@@ -315,7 +323,11 @@ class MorphologicalLimbHead(nn.Module):
             + limb_exp
             + peak_exp
         ).reshape(bsz, self.num_peaks * n_query, self.hidden_dim)
-        dec_out = self.decoder(tgt=dec_queries, memory=memory)
+        dec_out = self.decoder(
+            tgt=dec_queries,
+            memory=memory,
+            memory_key_padding_mask=enc_key_mask,
+        )
         return self.out_ln(dec_out).view(bsz, self.num_peaks, n_query, self.hidden_dim)
 
     def forward_single_limb(
@@ -425,8 +437,16 @@ class MorphologicalLimbHead(nn.Module):
         else:
             raise ValueError(f"Unsupported limb_kinematics shape: {limb_kinematics.shape}")
 
-        geom_emb = self.encode_kinematics(kin_flat)  # (bsz, n_limbs, 17)
-        h = self._encode_and_decode(z_flat, query_geom=geom_emb)  # (bsz, num_peaks, n_limbs, hidden_dim)
+        row_nonzero = kin_flat.abs().sum(dim=-1) > 1e-6  # (bsz, n_limbs)
+        sample_has_nonzero = row_nonzero.any(dim=-1, keepdim=True)
+        limb_padding_mask = sample_has_nonzero & (~row_nonzero)
+
+        geom_emb = self.encode_kinematics(kin_flat)  # (bsz, n_limbs, 26)
+        h = self._encode_and_decode(
+            z_flat,
+            query_geom=geom_emb,
+            limb_padding_mask=limb_padding_mask,
+        )  # (bsz, num_peaks, n_limbs, hidden_dim)
         limb_weights = self.weight_head(h).squeeze(-1)  # (bsz, num_peaks, n_limbs)
         mu_limbs = self.mu_head(h)  # (bsz, num_peaks, n_limbs, max_joints_per_limb)
         log_std_limbs = self.log_std_head(h)  # (bsz, num_peaks, n_limbs, max_joints_per_limb)
@@ -441,15 +461,29 @@ class MorphologicalLimbHead(nn.Module):
                     active_limb_indices.append(i)
             mu_assembled = torch.cat(pieces_mu, dim=-1)
             log_std_assembled = torch.cat(pieces_std, dim=-1)
-            peak_logits = (
-                limb_weights[:, :, active_limb_indices].mean(dim=-1)
-                if active_limb_indices
-                else limb_weights.mean(dim=-1)
-            )
+            if bool(limb_padding_mask.any()) and active_limb_indices:
+                valid_f = (~limb_padding_mask[:, active_limb_indices]).to(
+                    dtype=limb_weights.dtype
+                ).unsqueeze(1)
+                peak_logits = (
+                    limb_weights[:, :, active_limb_indices] * valid_f
+                ).sum(dim=-1) / valid_f.sum(dim=-1).clamp_min(1.0)
+            else:
+                peak_logits = (
+                    limb_weights[:, :, active_limb_indices].mean(dim=-1)
+                    if active_limb_indices
+                    else limb_weights.mean(dim=-1)
+                )
         else:
             mu_assembled = mu_limbs.reshape(bsz, self.num_peaks, n_limbs * self.max_joints_per_limb)
             log_std_assembled = log_std_limbs.reshape(bsz, self.num_peaks, n_limbs * self.max_joints_per_limb)
-            peak_logits = limb_weights.mean(dim=-1)
+            if bool(limb_padding_mask.any()):
+                valid_f = (~limb_padding_mask).to(dtype=limb_weights.dtype).unsqueeze(1)
+                peak_logits = (limb_weights * valid_f).sum(dim=-1) / valid_f.sum(
+                    dim=-1
+                ).clamp_min(1.0)
+            else:
+                peak_logits = limb_weights.mean(dim=-1)
 
         if target_action_dim is not None:
             cur_dim = mu_assembled.shape[-1]
@@ -806,7 +840,12 @@ class MultiPeakGMMActorHead(nn.Module):
         if deterministic_candidates:
             sampled = torch.tanh(mu_targ)
             if action_mask is not None:
-                sampled = sampled * action_mask
+                mask_b = (
+                    action_mask.unsqueeze(1)
+                    if action_mask.dim() == sampled.dim() - 1
+                    else action_mask
+                )
+                sampled = sampled * mask_b
             prior_weights = F.softmax(logits_targ, dim=-1)
             comp_indices = (
                 torch.arange(self.num_peaks, device=z_t.device, dtype=torch.long)
@@ -885,7 +924,12 @@ class MultiPeakGMMActorHead(nn.Module):
 
         sampled = torch.tanh(u)
         if action_mask is not None:
-            sampled = sampled * action_mask
+            mask_b = (
+                action_mask.unsqueeze(1)
+                if action_mask.dim() == sampled.dim() - 1
+                else action_mask
+            )
+            sampled = sampled * mask_b
 
         if abs(temperature - 1.0) < 1e-6:
             prior_weights = torch.full(

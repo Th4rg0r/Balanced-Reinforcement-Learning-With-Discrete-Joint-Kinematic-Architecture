@@ -409,3 +409,45 @@ def test_entropy_regularization_and_adaptive_exploration():
     _ = agent.select_action(obs, deterministic=False)
     assert abs(agent.get_diagnostics()["exploration_scale"] - 2.0) < 1e-5
 
+
+def test_mixed_leg_count_batching_and_offline_actor_critic_update():
+    """Verifies replay buffer batching across mixed 3-, 4-, and 5-leg trajectories and offline disciple Actor-Critic training."""
+    cfg = LAMCTSConfig(
+        obs_dim=27,
+        max_action_dim=12,
+        n_sim=4,
+        k_act=4,
+        unroll_steps=2,
+        batch_size=6,
+    )
+    agent = LatentActionMCTSAgent(config=cfg, device="cpu")
+
+    # Add trajectories with 3, 4, and 5 legs (offline disciple transitions without select_action)
+    for n_legs in (3, 4, 5):
+        mask = np.zeros(12, dtype=np.float32)
+        mask[: 2 * n_legs] = 1.0
+        kin = np.random.randn(n_legs, 11).astype(np.float32)
+        agent.set_episode_context(tweak_vector=np.zeros(18), action_mask=mask, limb_kinematics=kin)
+        for step in range(4):
+            obs = np.random.randn(27).astype(np.float32)
+            act = np.tanh(np.random.randn(12)).astype(np.float32) * mask
+            step_kin = np.random.randn(n_legs, 11).astype(np.float32)
+            agent.observe_transition(
+                obs, act, float(step + 1), obs, step == 3, False, {"limb_kinematics": step_kin}
+            )
+
+    assert len(agent.replay_buffer) == 3
+    batch = agent.replay_buffer.sample_unroll_batch(batch_size=6, device=torch.device("cpu"))
+    kin_batch = batch[9]
+    assert kin_batch is not None
+    assert kin_batch.shape[0] == 6 and kin_batch.shape[1] == 3 and kin_batch.shape[3] == 11
+    assert kin_batch.shape[2] >= 3
+
+    metrics = agent.train_step()
+    assert "loss_total" in metrics
+    assert np.isfinite(metrics["loss_total"])
+    assert any(
+        p.grad is not None and torch.norm(p.grad) > 0
+        for p in agent.actor_head.limb_head.parameters()
+    )
+

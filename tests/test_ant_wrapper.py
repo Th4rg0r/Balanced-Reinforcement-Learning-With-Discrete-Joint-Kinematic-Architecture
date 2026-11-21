@@ -645,3 +645,82 @@ def test_pure_velocity_reward_mode_non_negative_and_blends_1000_to_3000() -> Non
         wrapper.close()
 
 
+def test_random_training_leg_count_sector_angles_and_spawn_yaw() -> None:
+    """Verifies random 3-5 leg count, harsh-style angular sector placement, and 0-360 deg spawn yaw on training reset."""
+    import math
+    import mujoco
+
+    wrapper = MorphologicalAntBRLWrapper(
+        max_action_capacity=12,
+        fixed_action_space=True,
+        random_leg_count=True,
+        train_num_legs_min=3,
+        train_num_legs_max=5,
+        random_leg_angles=True,
+        leg_sector_margin=0.08,
+        random_spawn_yaw=True,
+    )
+    try:
+        observed_leg_counts = set()
+        observed_yaws = []
+        wrapper._rng = np.random.default_rng(12345)
+
+        for ep in range(30):
+            obs, info = wrapper.reset(options={"eval_mode": False})
+            assert obs.shape == (27,)
+            assert np.all(np.isfinite(obs))
+
+            n_legs = int(info["num_legs"])
+            assert 3 <= n_legs <= 5
+            observed_leg_counts.add(n_legs)
+
+            # Verify morphology mask matches 2 * n_legs active joints
+            mask = info["morphology_mask"]
+            assert np.all(mask[: 2 * n_legs] == 1.0)
+            assert np.all(mask[2 * n_legs :] == 0.0)
+            assert info["limb_kinematics"].shape == (n_legs, 11)
+
+            # Verify each leg angle belongs to a distinct sector of width 2*pi / n_legs
+            leg_angles = info["leg_angles"]
+            assert leg_angles is not None and len(leg_angles) == n_legs
+            sector_width = (2.0 * math.pi) / float(n_legs)
+            margin = 0.08 * sector_width
+            assigned_sectors = set()
+            for angle in leg_angles:
+                sec_idx = int(math.floor(angle / sector_width))
+                assert 0 <= sec_idx < n_legs
+                assigned_sectors.add(sec_idx)
+                low = sec_idx * sector_width + margin - 1e-6
+                high = (sec_idx + 1) * sector_width - margin + 1e-6
+                assert low <= angle <= high, (
+                    f"Leg angle {angle} outside sector {sec_idx} bounds [{low}, {high}]"
+                )
+            assert len(assigned_sectors) == n_legs
+
+            # Verify random spawn yaw in [0, 2*pi) rotates torso quaternion & world orientation
+            spawn_yaw = float(info["spawn_yaw"])
+            assert 0.0 <= spawn_yaw < 2.0 * math.pi
+            observed_yaws.append(spawn_yaw)
+            q_norm = float(np.linalg.norm(wrapper.mj_data.qpos[3:7]))
+            assert q_norm == pytest.approx(1.0, abs=1e-4)
+
+        assert observed_leg_counts == {3, 4, 5}, f"Expected all leg counts {{3, 4, 5}}, got {observed_leg_counts}"
+        assert max(observed_yaws) - min(observed_yaws) > 1.5, "Spawn yaw did not vary across [0, 2*pi)"
+
+        # Verify explicit spawn_yaw rotates torso X-axis in world frame as expected (e.g. 90 deg and 180 deg)
+        for target_yaw in (0.5 * math.pi, math.pi, 1.5 * math.pi):
+            wrapper.reset(seed=99, options={"eval_mode": True, "spawn_yaw": target_yaw})
+            torso_id = mujoco.mj_name2id(wrapper.mj_model, mujoco.mjtObj.mjOBJ_BODY, "torso")
+            xmat = wrapper.mj_data.xmat[torso_id].reshape(3, 3)
+            actual_yaw = math.atan2(float(xmat[1, 0]), float(xmat[0, 0])) % (2.0 * math.pi)
+            assert actual_yaw == pytest.approx(target_yaw, abs=0.08)
+
+        # Verify eval_mode=True defaults to canonical 4 legs, no random angles, and 0 spawn yaw
+        _, eval_info = wrapper.reset(seed=42, options={"eval_mode": True})
+        assert eval_info["num_legs"] == 4
+        assert eval_info["leg_angles"] is None
+        assert eval_info["spawn_yaw"] == pytest.approx(0.0, abs=1e-9)
+    finally:
+        wrapper.close()
+
+

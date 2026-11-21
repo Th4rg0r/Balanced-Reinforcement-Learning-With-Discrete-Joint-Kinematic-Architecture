@@ -127,10 +127,16 @@ ant_morph:
   pure_vel_min_threshold: 0.0        # optional speed deadband (m/s) in pure_velocity_reward_mode (0.0 = exact distance scale)
   pure_vel_start_return_ref: 1000.0  # rolling-20 raw return where pure velocity reward begins blending toward raw_reward
   pure_vel_end_return_ref: 3000.0    # rolling-20 raw return where agent_reward reaches 100% raw_reward
+  random_leg_count: true             # training-only: sample random number of legs per episode in [train_num_legs_min, train_num_legs_max]
+  train_num_legs_min: 3              # minimum random training leg count
+  train_num_legs_max: 5              # maximum random training leg count
+  random_leg_angles: true            # training-only: divide 360 deg into N sectors and sample one random angle per sector
+  leg_sector_margin: 0.08            # fractional sector boundary margin (0.08 = 8% margin on each sector edge)
+  random_spawn_yaw: true             # training-only: land on the surface at a random yaw angle in [0, 360) degrees
 
 # Run protocol defaults for experiments/train_ant_brl.py (CLI flags override; 0 = automatic)
 run:
-  seeds: 10
+  seeds: 4
   seed_offset: 42
   episodes: 0          # 0 = brl.total_episodes
   max_steps: 0         # 0 = ant_morph.max_episode_steps
@@ -139,3 +145,5 @@ run:
   checkpoint_interval: 500 # Periodic milestone checkpoint interval in episodes
   parallel_seeds: 3
   gpu_mem_fraction: 0.0
+  arena_mode: true     # multi-seed Arena Mode co-training (active actors + 1-on-1 offline actor-critic disciples)
+  arena_episodes_per_match: 1 # episodes per round pairing before rotating within the phase

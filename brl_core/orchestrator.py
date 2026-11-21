@@ -55,8 +55,16 @@ class BRLTrainingOrchestrator:
         max_steps: Optional[int] = None,
         train_agent_every: int = 10,
         step_callback: Optional[Callable[[int, int, float], None]] = None,
+        disciple_orchestrator: Optional["BRLTrainingOrchestrator"] = None,
+        disciple_episode_idx: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Executes a single co-evolutionary BRL episode (Warmup / BRL / Consolidation)."""
+        """Executes a single co-evolutionary BRL episode (Warmup / BRL / Consolidation).
+
+        When `disciple_orchestrator` is provided (Arena Mode), `self` acts as the Active Actor
+        (selecting actions in `self.env` via MCTS and training on-policy), while
+        `disciple_orchestrator` observes the transitions 1-on-1 and trains offline via
+        off-policy Actor-Critic updates.
+        """
         brl_cfg = self.cfg.brl
         is_warmup = episode_idx <= brl_cfg.warmup_episodes
         is_consolidation = episode_idx > brl_cfg.brl_episodes
@@ -75,6 +83,22 @@ class BRLTrainingOrchestrator:
                     )
                 )
             self._warmup_calibrated = True
+
+        if disciple_orchestrator is not None:
+            d_ep = disciple_episode_idx if disciple_episode_idx is not None else episode_idx
+            d_is_warmup = d_ep <= brl_cfg.warmup_episodes
+            if not d_is_warmup and not disciple_orchestrator._warmup_calibrated:
+                disciple_orchestrator.win_evaluator.ema_win_rate = 0.50
+                if disciple_orchestrator._warmup_returns:
+                    d_med = float(np.median(disciple_orchestrator._warmup_returns[-20:]))
+                    disciple_orchestrator.win_evaluator.r_ref = float(
+                        np.clip(
+                            d_med,
+                            disciple_orchestrator.win_evaluator.min_floor_ref,
+                            disciple_orchestrator.win_evaluator.benchmark_r_ref,
+                        )
+                    )
+                disciple_orchestrator._warmup_calibrated = True
 
         # 1. Balancer emits constraints (L_e, B_e, C_e)
         if hasattr(self.env, "get_exploration_progress"):
@@ -134,6 +158,14 @@ class BRLTrainingOrchestrator:
                 action_mask=morph_mask,
                 limb_kinematics=limb_kinematics,
             )
+        if disciple_orchestrator is not None and hasattr(
+            disciple_orchestrator.agent, "set_episode_context"
+        ):
+            disciple_orchestrator.agent.set_episode_context(
+                tweak_vector=perceived_tweak,
+                action_mask=morph_mask,
+                limb_kinematics=limb_kinematics,
+            )
 
         # 4. Agent interacts with environment E(w_e)
         step_limit = max_steps or self.cfg.ant_morph.max_episode_steps
@@ -144,6 +176,7 @@ class BRLTrainingOrchestrator:
         truncated = False
         last_info: Dict[str, Any] = reset_info
         agent_metrics: Dict[str, float] = {}
+        disciple_agent_metrics: Dict[str, float] = {}
 
         while steps < step_limit:
             action = self.agent.select_action(
@@ -157,6 +190,16 @@ class BRLTrainingOrchestrator:
             self.agent.observe_transition(
                 obs, action, float(reward), next_obs, terminated, truncated, info
             )
+            if disciple_orchestrator is not None:
+                if "exploration_progress" in info and hasattr(
+                    disciple_orchestrator.agent, "set_exploration_progress"
+                ):
+                    disciple_orchestrator.agent.set_exploration_progress(
+                        float(info["exploration_progress"])
+                    )
+                disciple_orchestrator.agent.observe_transition(
+                    obs, action, float(reward), next_obs, terminated, truncated, info
+                )
             raw_step_reward = float(info.get("raw_env_reward", reward))
             ep_return += raw_step_reward
             agent_ep_return += float(reward)
@@ -169,6 +212,8 @@ class BRLTrainingOrchestrator:
 
             if steps % train_agent_every == 0:
                 agent_metrics = self.agent.train_step()
+                if disciple_orchestrator is not None:
+                    disciple_agent_metrics = disciple_orchestrator.agent.train_step()
 
             if terminated or truncated:
                 break
@@ -184,6 +229,18 @@ class BRLTrainingOrchestrator:
             and (is_consolidation or episode_idx % reanalyze_every == 0)
         ):
             self.agent.reanalyze_batch(num_states=reanalyze_states)
+
+        if disciple_orchestrator is not None:
+            disciple_agent_metrics = disciple_orchestrator.agent.train_step()
+            d_ep = disciple_episode_idx if disciple_episode_idx is not None else episode_idx
+            d_is_consol = d_ep > brl_cfg.brl_episodes
+            if (
+                hasattr(disciple_orchestrator.agent, "reanalyze_batch")
+                and reanalyze_every > 0
+                and reanalyze_states > 0
+                and (d_is_consol or d_ep % reanalyze_every == 0)
+            ):
+                disciple_orchestrator.agent.reanalyze_batch(num_states=reanalyze_states)
 
         # 5. Evaluate duel outcome via WinEvaluator
         brl_info = last_info.get("brl_metrics", {})
@@ -291,8 +348,11 @@ class BRLTrainingOrchestrator:
             mean_phys_tweak = float(np.mean(w_proj))
             mean_perc_tweak = 0.0
 
-        summary = {
+        summary: Dict[str, Any] = {
             "episode": episode_idx,
+            "role": "actor",
+            "num_legs": int(reset_info.get("num_legs", getattr(self.env, "current_num_legs", 4))),
+            "spawn_yaw": float(reset_info.get("spawn_yaw", getattr(self.env, "current_spawn_yaw", 0.0))),
             "episode_return": ep_return,
             "agent_episode_return": agent_ep_return,
             "steps": steps,
@@ -322,4 +382,99 @@ class BRLTrainingOrchestrator:
             **bal_metrics,
         }
         self.episode_history.append(summary)
+
+        if disciple_orchestrator is not None:
+            d_ep = disciple_episode_idx if disciple_episode_idx is not None else episode_idx
+            d_is_warmup = d_ep <= brl_cfg.warmup_episodes
+            if hasattr(disciple_orchestrator.env, "total_env_steps"):
+                disciple_orchestrator.env.total_env_steps += steps
+            if hasattr(disciple_orchestrator.env, "update_return_curriculum"):
+                disciple_orchestrator.env.update_return_curriculum(
+                    ep_return,
+                    ep_steps=steps,
+                    required_steps=step_limit,
+                    terminated_unhealthy=unhealthy_term,
+                )
+            if hasattr(disciple_orchestrator.env, "current_return") and hasattr(
+                self.env, "current_return"
+            ):
+                disciple_orchestrator.env.current_return = max(
+                    float(disciple_orchestrator.env.current_return),
+                    float(self.env.current_return),
+                )
+            if d_is_warmup:
+                disciple_orchestrator._warmup_returns.append(float(ep_return))
+                if len(disciple_orchestrator._warmup_returns) > 20:
+                    disciple_orchestrator._warmup_returns = (
+                        disciple_orchestrator._warmup_returns[-20:]
+                    )
+            d_win_ind, d_dom_score, d_ema_win = (
+                disciple_orchestrator.win_evaluator.evaluate_episode(
+                    episode_return=ep_return,
+                    terminated_unhealthy=unhealthy_term,
+                    forward_velocity=x_vel,
+                )
+            )
+            disciple_orchestrator.mean_x_vel = (
+                0.9 * disciple_orchestrator.mean_x_vel + 0.1 * x_vel
+            )
+            disciple_orchestrator.termination_rate = (
+                0.9 * disciple_orchestrator.termination_rate
+                + 0.1 * float(unhealthy_term)
+            )
+            disciple_orchestrator.energy_cost = float(brl_info.get("energy_cost", 0.0))
+            disciple_orchestrator.last_perception_correctness = (
+                0.9 * disciple_orchestrator.last_perception_correctness + 0.1 * p_corr
+            )
+            disciple_orchestrator.last_leg_length_exactness = (
+                0.9 * disciple_orchestrator.last_leg_length_exactness + 0.1 * leg_exact
+            )
+            disciple_orchestrator.last_obs_rmse = (
+                0.9 * disciple_orchestrator.last_obs_rmse + 0.1 * obs_rmse
+            )
+            disciple_orchestrator.last_win = d_win_ind
+            disciple_orchestrator.last_dominance = d_dom_score
+            disciple_orchestrator.balancer.last_tweak = w_proj.copy()
+            disciple_orchestrator.balancer.replay_buffer.record_outcome(
+                episode_return=ep_return, tweak_vector=w_proj, failed=unhealthy_term
+            )
+
+            disciple_summary: Dict[str, Any] = {
+                "episode": d_ep,
+                "role": "disciple",
+                "num_legs": int(reset_info.get("num_legs", getattr(self.env, "current_num_legs", 4))),
+                "spawn_yaw": float(reset_info.get("spawn_yaw", getattr(self.env, "current_spawn_yaw", 0.0))),
+                "episode_return": ep_return,
+                "agent_episode_return": agent_ep_return,
+                "steps": steps,
+                "total_distance": float(brl_info.get("total_distance", 0.0)),
+                "x_velocity": float(brl_info.get("x_velocity", 0.0)),
+                "target_vel": float(
+                    getattr(disciple_orchestrator.env, "target_vel", brl_info.get("target_vel", 0.0))
+                ),
+                "current_vel": float(
+                    getattr(disciple_orchestrator.env, "current_vel", brl_info.get("current_vel", 0.0))
+                ),
+                "reward_blend_alpha": float(brl_info.get("reward_blend_alpha", 0.0)),
+                "win_indicator": d_win_ind,
+                "dominance_score": d_dom_score,
+                "ema_win_rate": d_ema_win,
+                "r_ref": disciple_orchestrator.win_evaluator.r_ref,
+                "budget": budget,
+                "mean_limit": float(np.mean(limits)),
+                "mean_cost": float(np.mean(costs)),
+                "mean_tweak": float(np.mean(w_proj)),
+                "mean_physics_tweak": mean_phys_tweak,
+                "mean_perception_tweak": mean_perc_tweak,
+                "perception_correctness": p_corr,
+                "leg_length_exactness": leg_exact,
+                "obs_exactness": obs_exact,
+                "obs_rmse": obs_rmse,
+                "tweaker_reward": 0.0,
+                "balancer_reward": 0.0,
+                **disciple_agent_metrics,
+            }
+            disciple_orchestrator.episode_history.append(disciple_summary)
+            summary["disciple_summary"] = disciple_summary
+
         return summary

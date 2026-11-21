@@ -152,6 +152,12 @@ class AntMorphConfig:
     pure_vel_min_threshold: float = 0.0
     pure_vel_start_return_ref: float = 1000.0
     pure_vel_end_return_ref: float = 3000.0
+    random_leg_count: bool = True
+    train_num_legs_min: int = 3
+    train_num_legs_max: int = 5
+    random_leg_angles: bool = True
+    leg_sector_margin: float = 0.08
+    random_spawn_yaw: bool = True
 
 
 @dataclass
@@ -182,7 +188,7 @@ class RunConfig:
     A value of 0 means "derive automatically" (see train_ant_brl.main).
     """
 
-    seeds: int = 3
+    seeds: int = 4
     seed_offset: int = 42
     episodes: int = 0  # 0 = brl.total_episodes
     max_steps: int = 0  # 0 = ant_morph.max_episode_steps
@@ -191,6 +197,8 @@ class RunConfig:
     checkpoint_interval: int = 500  # 0 = only save best + final checkpoints
     parallel_seeds: int = 3
     gpu_mem_fraction: float = 0.0  # per-process CUDA memory cap (0 = no cap)
+    arena_mode: bool = True
+    arena_episodes_per_match: int = 1
 
 
 @dataclass
