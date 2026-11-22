@@ -2,6 +2,7 @@
 
 from la_mcts.backbone import SubStateTokenizer, SelfAttentionBackbone, min_max_normalize
 from la_mcts.gmm_heads import (
+    JointReadyDistributionParams,
     MorphologicalLimbHead,
     MultiPeakGMMActorHead,
     SupportCriticHead,

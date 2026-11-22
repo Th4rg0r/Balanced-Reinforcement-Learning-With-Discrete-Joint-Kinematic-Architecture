@@ -294,12 +294,20 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             max_action_dim=self.cfg.max_action_dim,
         ).to(self.device)
 
+        use_joint_ready = (
+            bool(getattr(self.cfg, "joint_ready_mode", True))
+            and (self.cfg.obs_dim in (27, 105))
+            and self.cfg.max_action_dim >= 8
+        )
         self.actor_head = MultiPeakGMMActorHead(
             latent_dim=self.cfg.latent_dim,
             action_dim=self.cfg.max_action_dim,
             num_peaks=self.cfg.num_peaks,
             log_std_bounds=self.cfg.log_std_bounds,
             joints_per_limb=(2 if self.cfg.obs_dim <= 35 else None),
+            joint_ready_mode=use_joint_ready,
+            num_angle_peaks=int(getattr(self.cfg, "num_angle_peaks", 2)),
+            num_torque_peaks=int(getattr(self.cfg, "num_torque_peaks", self.cfg.num_peaks)),
         ).to(self.device)
 
         self.critic_head = SupportCriticHead(
@@ -385,6 +393,8 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
         self._latent_noise_unit: Optional[torch.Tensor] = None
         self._committed_peak: Optional[int] = None
         self._mode_hold_remaining: int = 0
+        self._max_tracked_limbs = max(4, self.cfg.max_action_dim // 2)
+        self._reset_joint_ready_state()
         self.total_transitions_observed: int = 0
         self.exploration_progress: float = 0.0
         self._diagnostics: Dict[str, float] = {
@@ -505,11 +515,52 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             z_cum_root + latent_std * self._latent_noise_unit, eps=1e-6
         )
 
+    def _reset_joint_ready_state(
+        self, joint_ranges_rad: Optional[np.ndarray] = None
+    ) -> None:
+        """Resets per-limb multi-step target-angle, positive-torque, and stop execution state."""
+        n_l = int(self._max_tracked_limbs)
+        self._joint_ready_initialized: bool = False
+        self._limb_target_angle_norm = np.zeros((n_l, 2), dtype=np.float32)
+        self._limb_target_angle_rad = np.zeros((n_l, 2), dtype=np.float32)
+        self._limb_start_angle_rad = np.zeros((n_l, 2), dtype=np.float32)
+        self._limb_torque_mag = np.zeros((n_l, 2), dtype=np.float32)
+        self._limb_stop_flag = np.zeros((n_l, 2), dtype=bool)
+        self._hinge_ready = np.ones((n_l, 2), dtype=bool)
+        self._limb_waiting_stop = np.zeros(n_l, dtype=bool)
+        self._limb_steps_active = np.zeros(n_l, dtype=np.int32)
+        self._last_resample_mask = np.ones(n_l, dtype=bool)
+        ranges = np.zeros((n_l, 2, 2), dtype=np.float32)
+        ranges[:, 0, 0] = math.radians(-30.0)
+        ranges[:, 0, 1] = math.radians(30.0)
+        ranges[:, 1, 0] = math.radians(30.0)
+        ranges[:, 1, 1] = math.radians(70.0)
+        if joint_ranges_rad is not None:
+            jr = np.asarray(joint_ranges_rad, dtype=np.float32)
+            if jr.ndim == 3 and jr.shape[1] >= 2 and jr.shape[2] == 2:
+                n_copy = min(n_l, jr.shape[0])
+                ranges[:n_copy] = jr[:n_copy, :2, :]
+        self._joint_ranges_rad = ranges
+        if hasattr(self, "actor_head"):
+            self.actor_head.set_active_joint_ready_context()
+
+    def _extract_current_joint_angles_rad(
+        self, obs_aligned: np.ndarray, n_limbs: int
+    ) -> np.ndarray:
+        """Extracts (n_limbs, 2) current [hip, ankle] joint angles in radians from canonical Ant obs."""
+        angles = np.zeros((n_limbs, 2), dtype=np.float32)
+        # Canonical Ant obs puts 8 leg angles (4 legs x [hip, ankle]) at indices 5..13
+        if obs_aligned.shape[0] >= 13:
+            n_copy = min(n_limbs, 4)
+            angles[:n_copy] = obs_aligned[5 : 5 + 2 * n_copy].reshape(n_copy, 2)
+        return angles
+
     def set_episode_context(
         self,
         tweak_vector: Optional[np.ndarray] = None,
         action_mask: Optional[np.ndarray] = None,
         limb_kinematics: Optional[np.ndarray] = None,
+        joint_ranges_rad: Optional[np.ndarray] = None,
     ) -> None:
         """Sets the context token (normalized tweak vector w_e / 1000), morphology mask, and limb kinematics."""
         if tweak_vector is not None:
@@ -532,6 +583,7 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
         self._latent_noise_unit = None
         self._committed_peak = None
         self._mode_hold_remaining = 0
+        self._reset_joint_ready_state(joint_ranges_rad=joint_ranges_rad)
         self.current_trajectory.context = self.current_context.copy()
         self.current_trajectory.action_mask = self.current_action_mask.copy()
         self.current_trajectory.limb_kinematics = (
@@ -593,6 +645,101 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                 if active_kin is not None
                 else None
             )
+
+            active_n_limbs = (
+                int(active_kin.shape[0])
+                if (active_kin is not None and np.ndim(active_kin) == 2)
+                else 4
+            )
+            active_n_limbs = min(active_n_limbs, int(self._max_tracked_limbs))
+            cur_angles_rad = self._extract_current_joint_angles_rad(
+                obs_aligned, int(self._max_tracked_limbs)
+            )
+            tol_rad = math.radians(float(getattr(self.cfg, "angle_tolerance_deg", 2.5)))
+            max_limb_steps = max(1, int(getattr(self.cfg, "max_limb_action_steps", 50)))
+            req_all_ankles = bool(getattr(self.cfg, "joint_ready_require_all_ankles", True))
+
+            if self.actor_head.joint_ready_mode:
+                if not self._joint_ready_initialized:
+                    resample_mask = np.ones(int(self._max_tracked_limbs), dtype=bool)
+                else:
+                    # 1) Check arrival of moving hinges
+                    for l_idx in range(active_n_limbs):
+                        timed_out = int(self._limb_steps_active[l_idx]) >= max_limb_steps
+                        for j_idx in range(2):
+                            if not self._hinge_ready[l_idx, j_idx]:
+                                cur_a = float(cur_angles_rad[l_idx, j_idx])
+                                targ_a = float(self._limb_target_angle_rad[l_idx, j_idx])
+                                start_a = float(self._limb_start_angle_rad[l_idx, j_idx])
+                                err = abs(cur_a - targ_a)
+                                crossed = (cur_a - targ_a) * (start_a - targ_a) <= 0.0
+                                if err <= tol_rad or crossed or timed_out:
+                                    # When one ankle in the joint reaches its desired position early,
+                                    # it stops immediately (torque=0) while the other ankle finishes.
+                                    self._hinge_ready[l_idx, j_idx] = True
+
+                    # 2) Determine which joints (limbs) sample a new (angle, torque, stop) set
+                    all_on_stop = bool(np.all(self._limb_waiting_stop[:active_n_limbs]))
+                    if all_on_stop:
+                        # All joints and ankles were on stop -> no change signal can arrive from a
+                        # moving ankle, so recalculate all joints every step.
+                        resample_mask = np.ones(int(self._max_tracked_limbs), dtype=bool)
+                    else:
+                        if req_all_ankles:
+                            limb_done = (
+                                self._hinge_ready[:active_n_limbs, 0]
+                                & self._hinge_ready[:active_n_limbs, 1]
+                            )
+                        else:
+                            limb_done = (
+                                self._hinge_ready[:active_n_limbs, 0]
+                                | self._hinge_ready[:active_n_limbs, 1]
+                            )
+                        finished_active = (
+                            ~self._limb_waiting_stop[:active_n_limbs]
+                        ) & limb_done
+                        resample_mask = np.zeros(int(self._max_tracked_limbs), dtype=bool)
+                        if bool(np.any(finished_active)):
+                            # Resample the finished joint(s) AND any waiting STOP joint(s) together
+                            resample_mask[:active_n_limbs] = (
+                                finished_active | self._limb_waiting_stop[:active_n_limbs]
+                            )
+                        elif bool(
+                            np.all(
+                                self._hinge_ready[:active_n_limbs, 0]
+                                & self._hinge_ready[:active_n_limbs, 1]
+                            )
+                        ):
+                            resample_mask[:active_n_limbs] = True
+
+                self._last_resample_mask = resample_mask.copy()
+                self.actor_head.set_active_joint_ready_context(
+                    current_angles_rad=torch.as_tensor(
+                        cur_angles_rad, dtype=torch.float32, device=self.device
+                    ),
+                    joint_ranges_rad=torch.as_tensor(
+                        self._joint_ranges_rad, dtype=torch.float32, device=self.device
+                    ),
+                    limb_resample_mask=torch.as_tensor(
+                        resample_mask, dtype=torch.bool, device=self.device
+                    ),
+                    ongoing_angle_norm=torch.as_tensor(
+                        self._limb_target_angle_norm, dtype=torch.float32, device=self.device
+                    ),
+                    ongoing_torque_pos=torch.as_tensor(
+                        self._limb_torque_mag, dtype=torch.float32, device=self.device
+                    ),
+                    ongoing_stop_flags=torch.as_tensor(
+                        self._limb_stop_flag.astype(np.float32),
+                        dtype=torch.float32,
+                        device=self.device,
+                    ),
+                    hinge_ready_mask=torch.as_tensor(
+                        self._hinge_ready.astype(np.float32),
+                        dtype=torch.float32,
+                        device=self.device,
+                    ),
+                )
 
             z_root = self.backbone(obs_t, context=ctx_t, history=hist_t).squeeze(0)
             ema_decay = float(getattr(self.cfg, "latent_ema_decay", 0.4))
@@ -695,6 +842,69 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                     if chosen_peak is not None:
                         self._committed_peak = chosen_peak
                     self._mode_hold_remaining = max(0, self._mode_hold_remaining - 1)
+
+            if self.actor_head.joint_ready_mode:
+                chosen_cmd = getattr(root_node, "chosen_joint_command", None)
+                if chosen_cmd is not None and bool(np.any(self._last_resample_mask[:active_n_limbs])):
+                    c_angle, c_torque, c_stop = chosen_cmd
+                    n_cmd_limbs = min(active_n_limbs, c_angle.shape[0])
+                    for l_idx in range(n_cmd_limbs):
+                        if self._last_resample_mask[l_idx]:
+                            self._limb_target_angle_norm[l_idx] = c_angle[l_idx, :2]
+                            r_min = self._joint_ranges_rad[l_idx, :, 0]
+                            r_max = self._joint_ranges_rad[l_idx, :, 1]
+                            mid_rad = 0.5 * (r_min + r_max)
+                            self._limb_target_angle_rad[l_idx] = np.clip(
+                                mid_rad + c_angle[l_idx, :2] * (0.5 * math.pi),
+                                r_min,
+                                r_max,
+                            )
+                            self._limb_start_angle_rad[l_idx] = cur_angles_rad[l_idx].copy()
+                            self._limb_torque_mag[l_idx] = np.clip(c_torque[l_idx, :2], 0.0, 1.0)
+                            self._limb_stop_flag[l_idx] = c_stop[l_idx, :2] >= 0.5
+                            self._limb_steps_active[l_idx] = 0
+                            for j_idx in range(2):
+                                at_targ = (
+                                    abs(
+                                        float(cur_angles_rad[l_idx, j_idx])
+                                        - float(self._limb_target_angle_rad[l_idx, j_idx])
+                                    )
+                                    <= tol_rad
+                                )
+                                self._hinge_ready[l_idx, j_idx] = bool(
+                                    self._limb_stop_flag[l_idx, j_idx] or at_targ
+                                )
+                            self._limb_waiting_stop[l_idx] = bool(
+                                self._hinge_ready[l_idx, 0] and self._hinge_ready[l_idx, 1]
+                            )
+                    self._joint_ready_initialized = True
+
+                # Compute exact per-hinge motor torques from active (angle, positive_torque, stop, ready)
+                motor_out = np.zeros((int(self._max_tracked_limbs), 2), dtype=np.float32)
+                for l_idx in range(active_n_limbs):
+                    for j_idx in range(2):
+                        if self._limb_stop_flag[l_idx, j_idx] or self._hinge_ready[l_idx, j_idx]:
+                            motor_out[l_idx, j_idx] = 0.0
+                        else:
+                            diff_rad = float(self._limb_target_angle_rad[l_idx, j_idx]) - float(
+                                cur_angles_rad[l_idx, j_idx]
+                            )
+                            sign_dir = 1.0 if diff_rad >= 0.0 else -1.0
+                            motor_out[l_idx, j_idx] = float(
+                                sign_dir * self._limb_torque_mag[l_idx, j_idx]
+                            )
+                    if not self._limb_waiting_stop[l_idx]:
+                        self._limb_steps_active[l_idx] += 1
+
+                flat_motor = motor_out.reshape(-1)
+                if flat_motor.shape[0] < chosen_action.shape[0]:
+                    flat_motor = np.pad(
+                        flat_motor, (0, chosen_action.shape[0] - flat_motor.shape[0])
+                    )
+                else:
+                    flat_motor = flat_motor[: chosen_action.shape[0]]
+                chosen_action = flat_motor
+                self.actor_head.set_active_joint_ready_context()
 
         self._last_mcts_info = (root_samples, policy_weights, root_value)
         if len(self.current_trajectory) == 0:
@@ -800,6 +1010,11 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
         )
         self._last_mcts_info = None
         self._last_limb_kinematics = None
+        if "joint_ranges_rad" in info and info["joint_ranges_rad"] is not None:
+            jr = np.asarray(info["joint_ranges_rad"], dtype=np.float32)
+            if jr.ndim == 3 and jr.shape[1] >= 2 and jr.shape[2] == 2:
+                n_copy = min(self._joint_ranges_rad.shape[0], jr.shape[0])
+                self._joint_ranges_rad[:n_copy] = jr[:n_copy, :2, :]
 
         # Record transition to rolling history
         self._pending_history_step = None
@@ -814,6 +1029,7 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             self._latent_noise_unit = None
             self._committed_peak = None
             self._mode_hold_remaining = 0
+            self._reset_joint_ready_state()
             self.current_trajectory = EpisodeTrajectory(
                 context=self.current_context.copy(),
                 action_mask=self.current_action_mask.copy(),
@@ -1131,16 +1347,20 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             self.backbone.load_state_dict(state["backbone"])
         if "actor_head" in state:
             actor_state = dict(state["actor_head"])
+            cur_actor_sd = self.actor_head.state_dict()
             w_key = "limb_head.kin_proj.0.weight"
-            if w_key in actor_state:
+            if w_key in actor_state and w_key in cur_actor_sd:
                 saved_w = actor_state[w_key]
-                cur_w = self.actor_head.state_dict()[w_key]
+                cur_w = cur_actor_sd[w_key]
                 if saved_w.shape[1] < cur_w.shape[1]:
                     pad_cols = cur_w.shape[1] - saved_w.shape[1]
                     actor_state[w_key] = torch.nn.functional.pad(
                         saved_w, (0, pad_cols)
                     )
-            self.actor_head.load_state_dict(actor_state)
+            for k, v in cur_actor_sd.items():
+                if k not in actor_state or actor_state[k].shape != v.shape:
+                    actor_state[k] = v
+            self.actor_head.load_state_dict(actor_state, strict=False)
         if "critic_head" in state:
             self.critic_head.load_state_dict(state["critic_head"])
         if "rep_trainer" in state:

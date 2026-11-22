@@ -23,6 +23,8 @@ class MCTSNode:
         "prior_weights",
         "sampled_peaks",
         "chosen_peak",
+        "sampled_joint_commands",
+        "chosen_joint_command",
         "visit_counts",
         "virtual_counts",
         "q_values",
@@ -41,6 +43,7 @@ class MCTSNode:
         v_value: float = 0.0,
         z_cum_state: Optional[torch.Tensor] = None,
         sampled_peaks: Optional[np.ndarray] = None,
+        sampled_joint_commands: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> None:
         self.z_state: torch.Tensor = z_state
         self.z_cum_state: torch.Tensor = z_cum_state if z_cum_state is not None else z_state
@@ -48,6 +51,10 @@ class MCTSNode:
         self.v_value: float = float(v_value)
         self.sampled_peaks: Optional[np.ndarray] = sampled_peaks
         self.chosen_peak: Optional[int] = None
+        self.sampled_joint_commands: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = (
+            sampled_joint_commands
+        )
+        self.chosen_joint_command: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
 
         if sampled_actions is not None and prior_weights is not None:
             k_act = sampled_actions.shape[0]
@@ -180,6 +187,7 @@ class SampledContinuousMCTS:
             return_peaks=True,
             deterministic_candidates=deterministic_candidates,
         )
+        root_joint_cmds = getattr(self.actor_head, "last_sampled_joint_commands", None)
         v_val = float(self.critic_head(cum_state.unsqueeze(0)).squeeze().item())
         return MCTSNode(
             z_state=z_state,
@@ -189,6 +197,7 @@ class SampledContinuousMCTS:
             v_value=v_val,
             z_cum_state=cum_state,
             sampled_peaks=sampled_peaks_t.detach().cpu().numpy(),
+            sampled_joint_commands=root_joint_cmds,
         )
 
     def search(
@@ -408,6 +417,14 @@ class SampledContinuousMCTS:
 
             if root.sampled_peaks is not None and 0 <= chosen_idx < len(root.sampled_peaks):
                 root.chosen_peak = int(root.sampled_peaks[chosen_idx])
+            if root.sampled_joint_commands is not None:
+                a_cmd, t_cmd, s_cmd = root.sampled_joint_commands
+                if 0 <= chosen_idx < a_cmd.shape[0]:
+                    root.chosen_joint_command = (
+                        a_cmd[chosen_idx].detach().cpu().numpy(),
+                        t_cmd[chosen_idx].detach().cpu().numpy(),
+                        s_cmd[chosen_idx].detach().cpu().numpy(),
+                    )
 
             root_actions_np = root.sampled_actions.detach().cpu().numpy()
             chosen_action = root_actions_np[chosen_idx]

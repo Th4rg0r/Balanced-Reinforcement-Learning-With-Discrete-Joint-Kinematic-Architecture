@@ -480,6 +480,27 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
                 )
         return np.array(k_list, dtype=np.float32)
 
+    def get_joint_ranges_rad(self) -> np.ndarray:
+        """Returns (num_legs, 2, 2) array of [min_rad, max_rad] joint limits for (hip, ankle) per leg."""
+        model = self.mj_model
+        n_legs = int(self.current_num_legs)
+        ranges = np.zeros((n_legs, 2, 2), dtype=np.float32)
+        # Default Ant ranges: hip [-30, 30] deg, ankle [30, 70] deg
+        ranges[:, 0, 0] = math.radians(-30.0)
+        ranges[:, 0, 1] = math.radians(30.0)
+        ranges[:, 1, 0] = math.radians(30.0)
+        ranges[:, 1, 1] = math.radians(70.0)
+        # Joint 0 is root free joint; hinge joints start at index 1
+        max_j = min(n_legs * 2, int(model.njnt) - 1)
+        if max_j > 0:
+            raw = np.asarray(model.jnt_range[1 : 1 + max_j], dtype=np.float32).reshape(-1, 2)
+            for idx in range(raw.shape[0]):
+                leg_i = idx // 2
+                hinge_j = idx % 2
+                if leg_i < n_legs and raw[idx, 1] > raw[idx, 0]:
+                    ranges[leg_i, hinge_j] = raw[idx]
+        return ranges
+
     def set_total_env_steps(self, total_env_steps: int) -> None:
         """Synchronizes global training step counter."""
         self.total_env_steps = max(0, int(total_env_steps))
@@ -769,6 +790,7 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         info["num_legs"] = self.current_num_legs
         info["leg_angles"] = self.current_leg_angles
         info["spawn_yaw"] = float(self.current_spawn_yaw)
+        info["joint_ranges_rad"] = self.get_joint_ranges_rad()
         return obs_distorted, info
 
     def step(
@@ -992,6 +1014,7 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         info["limb_kinematics"] = perc_kinematics
         info["true_limb_kinematics"] = true_kinematics
         info["perceived_limb_kinematics"] = perc_kinematics
+        info["joint_ranges_rad"] = self.get_joint_ranges_rad()
         info["action_smoothness_coef"] = float(cur_smooth_coef)
         info["action_ema_alpha"] = float(eff_ema_alpha)
         info["forward_reward_weight"] = float(eff_forward_weight)

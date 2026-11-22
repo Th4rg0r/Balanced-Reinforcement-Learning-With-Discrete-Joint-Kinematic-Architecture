@@ -451,3 +451,200 @@ def test_mixed_leg_count_batching_and_offline_actor_critic_update():
         for p in agent.actor_head.limb_head.parameters()
     )
 
+
+def test_six_head_joint_ready_distribution_shapes_and_bounds():
+    """Verifies 6-head per-limb architecture: 2-peak angle [-1, 1], 4-peak positive torque (0, 1), and boolean stop."""
+    actor = MultiPeakGMMActorHead(
+        latent_dim=64,
+        action_dim=8,
+        num_peaks=4,
+        joints_per_limb=2,
+        joint_ready_mode=True,
+        num_angle_peaks=2,
+        num_torque_peaks=4,
+    )
+    z_t = torch.randn(3, 64, requires_grad=True)
+    kin = torch.randn(3, 4, 11)
+
+    params = actor.get_joint_ready_distribution_params(z_t, limb_kinematics=kin)
+    # 4 legs, 2 joints per leg (hip, knee)
+    assert params.angle_logits.shape == (3, 4, 2)
+    assert params.angle_mu.shape == (3, 4, 2, 2)
+    assert params.angle_std.shape == (3, 4, 2, 2)
+    assert params.torque_logits.shape == (3, 4, 4)
+    assert params.torque_mu.shape == (3, 4, 4, 2)
+    assert params.torque_std.shape == (3, 4, 4, 2)
+    assert params.stop_logits.shape == (3, 4, 2)
+
+    sampled, priors = actor.sample_actions(z_t, k_act=8, limb_kinematics=kin)
+    assert sampled.shape == (3, 8, 8)
+    assert priors.shape == (3, 8)
+    assert torch.all(sampled >= -1.0) and torch.all(sampled <= 1.0)
+
+    assert actor.last_sampled_joint_commands is not None
+    angle_cmd, torque_cmd, stop_cmd = actor.last_sampled_joint_commands
+    assert angle_cmd.shape == (3, 8, 4, 2)
+    assert torque_cmd.shape == (3, 8, 4, 2)
+    assert stop_cmd.shape == (3, 8, 4, 2)
+    # Angle head in [-1, 1], Torque head strictly positive in [0, 1], Stop head boolean in {0, 1}
+    assert torch.all(angle_cmd >= -1.0) and torch.all(angle_cmd <= 1.0)
+    assert torch.all(torque_cmd > 0.0) and torch.all(torque_cmd <= 1.0)
+    assert torch.all((stop_cmd == 0.0) | (stop_cmd == 1.0))
+
+    # Verify gradients flow through all 6 heads during log_prob + entropy evaluation
+    lp, tot_ent, peak_ent, mean_std, mu_comb = actor.compute_log_prob_pre_tanh_and_entropy(
+        z_t, sampled, limb_kinematics=kin, return_mu=True
+    )
+    assert lp.shape == (3, 8)
+    assert tot_ent.shape == (3,)
+    assert peak_ent.shape == (3,)
+    assert mean_std.shape == (3,)
+    assert mu_comb.shape == (3, 4, 8)
+    loss = -(lp.mean() + 0.1 * tot_ent.mean())
+    loss.backward()
+    for head_mod in (
+        actor.limb_head.angle_weight_head,
+        actor.limb_head.angle_mu_head,
+        actor.limb_head.angle_log_std_head,
+        actor.limb_head.torque_weight_head,
+        actor.limb_head.torque_mu_head,
+        actor.limb_head.torque_log_std_head,
+        actor.limb_head.stop_head,
+    ):
+        assert any(
+            p.grad is not None and torch.norm(p.grad) > 0 for p in head_mod.parameters()
+        )
+
+
+def test_absolute_degree_mapping_hip_and_ankle():
+    """Verifies [-1, 1] maps to exact mid_deg ± 90 deg for both hip [-30, 30] and ankle [30, 70]."""
+    ranges_deg = torch.tensor(
+        [
+            [[-30.0, 30.0], [30.0, 70.0]],
+        ],
+        dtype=torch.float32,
+    )
+    ranges_rad = torch.deg2rad(ranges_deg)
+
+    # 0.0 -> midpoint (0 deg for hip, 50 deg for ankle)
+    zero_norm = torch.zeros((1, 2), dtype=torch.float32)
+    raw_0, reach_0 = MorphologicalLimbHead.angle_norm_to_target_rad(zero_norm, ranges_rad)
+    assert torch.allclose(torch.rad2deg(raw_0), torch.tensor([[0.0, 50.0]]), atol=1e-4)
+    assert torch.allclose(torch.rad2deg(reach_0), torch.tensor([[0.0, 50.0]]), atol=1e-4)
+
+    # +15 deg -> norm = 15 / 90: exact +15 deg offset from midpoint on both (15 deg hip, 65 deg ankle)
+    norm_15 = torch.full((1, 2), 15.0 / 90.0, dtype=torch.float32)
+    raw_15, reach_15 = MorphologicalLimbHead.angle_norm_to_target_rad(norm_15, ranges_rad)
+    assert torch.allclose(torch.rad2deg(raw_15), torch.tensor([[15.0, 65.0]]), atol=1e-4)
+    assert torch.allclose(torch.rad2deg(reach_15), torch.tensor([[15.0, 65.0]]), atol=1e-4)
+
+    # +35 deg -> norm = 35 / 90: raw target is +35 deg from midpoint (35 deg hip, 85 deg ankle),
+    # and arrival target clamps to physical range limits (30 deg hip, 70 deg ankle)
+    norm_35 = torch.full((1, 2), 35.0 / 90.0, dtype=torch.float32)
+    raw_35, reach_35 = MorphologicalLimbHead.angle_norm_to_target_rad(norm_35, ranges_rad)
+    assert torch.allclose(torch.rad2deg(raw_35), torch.tensor([[35.0, 85.0]]), atol=1e-4)
+    assert torch.allclose(torch.rad2deg(reach_35), torch.tensor([[30.0, 70.0]]), atol=1e-4)
+
+    # Motor torque sign follows target_angle - current_angle, and stop=1 sets torque to 0
+    cur_rad = torch.deg2rad(torch.tensor([[20.0, 60.0]], dtype=torch.float32))
+    torque_pos = torch.tensor([[0.6, 0.8]], dtype=torch.float32)
+    stop_none = torch.zeros((1, 2), dtype=torch.float32)
+    torques = MorphologicalLimbHead.compute_motor_torques(
+        norm_15, torque_pos, stop_none, cur_rad, ranges_rad
+    )
+    # Hip target 15 < cur 20 -> -0.6; Ankle target 65 > cur 60 -> +0.8
+    assert torch.allclose(torques, torch.tensor([[-0.6, 0.8]]), atol=1e-5)
+
+    stop_hip = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
+    torques_stopped = MorphologicalLimbHead.compute_motor_torques(
+        norm_15, torque_pos, stop_hip, cur_rad, ranges_rad
+    )
+    assert torch.allclose(torques_stopped, torch.tensor([[0.0, 0.8]]), atol=1e-5)
+
+
+def test_per_limb_multi_step_execution_and_all_stop_recalculation():
+    """Verifies multi-step angle completion, early single-ankle stop within a joint,
+    waiting-STOP wakeup on another joint's completion, and every-step recalculation when all joints are on STOP.
+    """
+    from config import load_config
+
+    sys_cfg = load_config("config/default_config.yaml")
+    assert sys_cfg.la_mcts.joint_ready_mode is True
+    assert sys_cfg.ant_morph.random_leg_count is False
+    assert sys_cfg.ant_morph.random_leg_angles is False
+    assert sys_cfg.ant_morph.random_spawn_yaw is True
+
+    cfg = LAMCTSConfig(
+        obs_dim=27,
+        max_action_dim=8,
+        n_sim=4,
+        k_act=4,
+        joint_ready_mode=True,
+        joint_ready_require_all_ankles=True,
+        angle_tolerance_deg=2.0,
+        max_limb_action_steps=50,
+    )
+    agent = LatentActionMCTSAgent(config=cfg, device="cpu")
+    agent.set_episode_context(tweak_vector=np.zeros(18))
+
+    # Step 0: initial sample sets targets for all 4 joints
+    obs0 = np.zeros(27, dtype=np.float32)
+    # Set current joint angles to midpoints: hip=0 rad, ankle=50 deg in rad
+    for l_idx in range(4):
+        obs0[5 + 2 * l_idx] = 0.0
+        obs0[5 + 2 * l_idx + 1] = math.radians(50.0)
+    _ = agent.select_action(obs0, deterministic=False)
+    assert np.all(agent._last_resample_mask[:4])
+
+    # Manually configure Joint 0 as actively moving (hip target +20 deg, knee target +65 deg),
+    # Joint 1 as waiting on STOP (both ankles stopped), and Joints 2 & 3 as moving to +20/+65 deg.
+    agent._limb_target_angle_rad[:, 0] = math.radians(20.0)
+    agent._limb_target_angle_rad[:, 1] = math.radians(65.0)
+    agent._limb_start_angle_rad[:, 0] = 0.0
+    agent._limb_start_angle_rad[:, 1] = math.radians(50.0)
+    agent._limb_torque_mag[:, :] = 0.75
+    agent._limb_stop_flag[:, :] = False
+    agent._hinge_ready[:, :] = False
+    agent._limb_waiting_stop[:] = False
+
+    # Put Joint 1 on STOP
+    agent._limb_stop_flag[1, :] = True
+    agent._hinge_ready[1, :] = True
+    agent._limb_waiting_stop[1] = True
+
+    # Step 1: Joint 0's hip reaches +20 deg early, but Joint 0's knee is only at +55 deg (not at +65 deg yet).
+    obs1 = obs0.copy()
+    obs1[5] = math.radians(20.0)       # Joint 0 hip reached target!
+    obs1[6] = math.radians(55.0)       # Joint 0 knee still moving toward 65 deg
+    act1 = agent.select_action(obs1, deterministic=False)
+    # Neither Joint 0 nor waiting Joint 1 should resample yet because Joint 0's knee is not ready!
+    assert not np.any(agent._last_resample_mask[:4])
+    # Joint 0's hip must have stopped at 0.0 torque while Joint 0's knee continues with +0.75 torque
+    assert act1[0] == pytest.approx(0.0, abs=1e-6)
+    assert act1[1] == pytest.approx(0.75, abs=1e-6)
+    # Waiting Joint 1 has 0.0 torque on both ankles
+    assert act1[2] == pytest.approx(0.0, abs=1e-6)
+    assert act1[3] == pytest.approx(0.0, abs=1e-6)
+
+    # Step 2: Now Joint 0's knee also reaches +65 deg (while Joints 2 and 3 are still at 5 deg / 55 deg).
+    obs2 = obs1.copy()
+    obs2[6] = math.radians(65.0)       # Joint 0 knee reached target!
+    obs2[9] = math.radians(5.0)        # Joint 2 hip still moving
+    obs2[10] = math.radians(55.0)      # Joint 2 knee still moving
+    obs2[11] = math.radians(5.0)       # Joint 3 hip still moving
+    obs2[12] = math.radians(55.0)      # Joint 3 knee still moving
+    _ = agent.select_action(obs2, deterministic=False)
+    # Joint 0 (finished) AND Joint 1 (waiting on STOP) must resample together, while Joints 2 & 3 do not!
+    assert bool(agent._last_resample_mask[0]) is True
+    assert bool(agent._last_resample_mask[1]) is True
+    assert bool(agent._last_resample_mask[2]) is False
+    assert bool(agent._last_resample_mask[3]) is False
+
+    # Step 3: When ALL joints and ankles are on STOP, all joints must recalculate on the next step
+    agent._limb_stop_flag[:, :] = True
+    agent._hinge_ready[:, :] = True
+    agent._limb_waiting_stop[:] = True
+    _ = agent.select_action(obs2, deterministic=False)
+    assert np.all(agent._last_resample_mask[:4])
+
+

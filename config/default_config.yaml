@@ -6,7 +6,13 @@ la_mcts:
   n_heads: 4
   l_enc: 2
   latent_dim: 256
+  joint_ready_mode: true
+  joint_ready_require_all_ankles: true
+  num_angle_peaks: 2
+  num_torque_peaks: 4
   num_peaks: 4
+  angle_tolerance_deg: 2.5
+  max_limb_action_steps: 50
   log_std_bounds: [-1.8, 0.25]
   use_categorical_critic: true
   support_min: -150
@@ -127,10 +133,10 @@ ant_morph:
   pure_vel_min_threshold: 0.0        # optional speed deadband (m/s) in pure_velocity_reward_mode (0.0 = exact distance scale)
   pure_vel_start_return_ref: 1000.0  # rolling-20 raw return where pure velocity reward begins blending toward raw_reward
   pure_vel_end_return_ref: 3000.0    # rolling-20 raw return where agent_reward reaches 100% raw_reward
-  random_leg_count: true             # training-only: sample random number of legs per episode in [train_num_legs_min, train_num_legs_max]
+  random_leg_count: false            # training-only: sample random number of legs per episode in [train_num_legs_min, train_num_legs_max]
   train_num_legs_min: 3              # minimum random training leg count
   train_num_legs_max: 5              # maximum random training leg count
-  random_leg_angles: true            # training-only: divide 360 deg into N sectors and sample one random angle per sector
+  random_leg_angles: false           # training-only: divide 360 deg into N sectors and sample one random angle per sector
   leg_sector_margin: 0.08            # fractional sector boundary margin (0.08 = 8% margin on each sector edge)
   random_spawn_yaw: true             # training-only: land on the surface at a random yaw angle in [0, 360) degrees
 

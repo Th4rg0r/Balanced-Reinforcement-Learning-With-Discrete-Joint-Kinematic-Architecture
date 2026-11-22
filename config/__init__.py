@@ -20,7 +20,13 @@ class LAMCTSConfig:
     n_heads: int = 4
     l_enc: int = 2
     latent_dim: int = 256
+    joint_ready_mode: bool = True
+    joint_ready_require_all_ankles: bool = True
+    num_angle_peaks: int = 2
+    num_torque_peaks: int = 4
     num_peaks: int = 4
+    angle_tolerance_deg: float = 2.5
+    max_limb_action_steps: int = 50
     log_std_bounds: Tuple[float, float] = (-1.5, 0.25)
     use_categorical_critic: bool = True
     support_min: int = -150
@@ -152,10 +158,10 @@ class AntMorphConfig:
     pure_vel_min_threshold: float = 0.0
     pure_vel_start_return_ref: float = 1000.0
     pure_vel_end_return_ref: float = 3000.0
-    random_leg_count: bool = True
+    random_leg_count: bool = False
     train_num_legs_min: int = 3
     train_num_legs_max: int = 5
-    random_leg_angles: bool = True
+    random_leg_angles: bool = False
     leg_sector_margin: float = 0.08
     random_spawn_yaw: bool = True
 
