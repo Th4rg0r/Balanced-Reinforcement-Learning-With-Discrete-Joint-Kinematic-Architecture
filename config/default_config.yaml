@@ -7,7 +7,7 @@ la_mcts:
   l_enc: 2
   latent_dim: 256
   joint_ready_mode: true
-  joint_ready_require_all_ankles: true
+  joint_ready_require_all_ankles: false
   num_angle_peaks: 2
   num_torque_peaks: 4
   num_peaks: 4
@@ -138,7 +138,7 @@ ant_morph:
   train_num_legs_max: 5              # maximum random training leg count
   random_leg_angles: false           # training-only: divide 360 deg into N sectors and sample one random angle per sector
   leg_sector_margin: 0.08            # fractional sector boundary margin (0.08 = 8% margin on each sector edge)
-  random_spawn_yaw: true             # training-only: land on the surface at a random yaw angle in [0, 360) degrees
+  random_spawn_yaw: false             # training-only: land on the surface at a random yaw angle in [0, 360) degrees
 
 # Run protocol defaults for experiments/train_ant_brl.py (CLI flags override; 0 = automatic)
 run:
