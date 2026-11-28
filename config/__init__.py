@@ -25,8 +25,8 @@ class LAMCTSConfig:
     num_angle_peaks: int = 2
     num_torque_peaks: int = 4
     num_peaks: int = 4
-    angle_tolerance_deg: float = 2.5
-    max_limb_action_steps: int = 50
+    angle_tolerance_deg: float = 5.0
+    max_limb_action_steps: int = 12
     log_std_bounds: Tuple[float, float] = (-1.5, 0.25)
     use_categorical_critic: bool = True
     support_min: int = -150
@@ -149,8 +149,8 @@ class AntMorphConfig:
     forward_return_ref: float = 5000.0
     vel_std_threshold: float = 0.15
     vel_shift_factor: float = 3000.0
-    upside_down_time_limit: float = 0.0
-    upside_down_penalty: float = 0.0
+    upside_down_time_limit: float = 2.0
+    upside_down_penalty: float = 10.0
     min_healthy_vel: float = 0.10
     stationary_penalty_coef: float = 1.50
     stationary_vel_window: int = 20

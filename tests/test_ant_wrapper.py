@@ -724,3 +724,60 @@ def test_random_training_leg_count_sector_angles_and_spawn_yaw() -> None:
         wrapper.close()
 
 
+def test_upside_down_time_limit_and_penalty() -> None:
+    """Verifies training-only upside_down_time_limit termination and upside_down_penalty deduction."""
+    import mujoco
+
+    wrapper = MorphologicalAntBRLWrapper(
+        max_action_capacity=12,
+        fixed_action_space=True,
+        upside_down_time_limit=0.10,  # 2 steps at dt=0.05s
+        upside_down_penalty=10.0,
+        pure_velocity_reward_mode=True,
+        random_leg_count=False,
+        random_leg_angles=False,
+        random_spawn_yaw=False,
+    )
+    try:
+        # 1. Training mode (eval_mode=False): flip torso upside down (180 deg around X-axis -> quat = [0, 1, 0, 0])
+        wrapper.reset(seed=42, options={"eval_mode": False})
+        wrapper.mj_data.qpos[2] = 0.55
+        wrapper.mj_data.qpos[3:7] = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float64)
+        wrapper.mj_data.qvel[:] = 0.0
+        mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+
+        zero_act = np.zeros(12, dtype=np.float32)
+        _, rew1, term1, _, info1 = wrapper.step(zero_act)
+        assert info1["upside_down_time"] == pytest.approx(0.05, abs=1e-5)
+        assert not info1["upside_down_terminated"]
+        assert not term1
+
+        # Keep inverted for step 2 -> upside_down_time reaches 0.10 >= upside_down_time_limit
+        wrapper.mj_data.qpos[2] = 0.55
+        wrapper.mj_data.qpos[3:7] = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float64)
+        wrapper.mj_data.qvel[:] = 0.0
+        mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+
+        _, rew2, term2, _, info2 = wrapper.step(zero_act)
+        assert info2["upside_down_time"] == pytest.approx(0.10, abs=1e-5)
+        assert info2["upside_down_terminated"] is True
+        assert info2["brl_metrics"]["upside_down_terminated"] is True
+        assert term2 is True
+        assert rew2 == pytest.approx(info2["pure_vel_reward"] - 10.0, abs=1e-5)
+        assert info2["agent_reward"] == pytest.approx(rew2, abs=1e-5)
+
+        # 2. Eval mode (eval_mode=True): same inverted state does NOT trigger upside_down_terminated or penalty
+        wrapper.reset(seed=42, options={"eval_mode": True})
+        for _ in range(3):
+            wrapper.mj_data.qpos[2] = 0.55
+            wrapper.mj_data.qpos[3:7] = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float64)
+            wrapper.mj_data.qvel[:] = 0.0
+            mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+            _, rew_eval, term_eval, _, info_eval = wrapper.step(zero_act)
+            assert info_eval["upside_down_terminated"] is False
+            assert rew_eval == pytest.approx(info_eval["raw_env_reward"], abs=1e-5)
+    finally:
+        wrapper.close()
+
+
+
