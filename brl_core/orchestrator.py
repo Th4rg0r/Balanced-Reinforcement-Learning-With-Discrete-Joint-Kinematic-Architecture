@@ -47,7 +47,27 @@ class BRLTrainingOrchestrator:
         self.last_obs_rmse: float = 0.0
         self.episode_history: List[Dict[str, Any]] = []
         self._warmup_returns: List[float] = []
+        self._warmup_survival_steps: List[int] = []
         self._warmup_calibrated: bool = False
+
+    def _is_in_warmup(self, episode_idx: int, step_limit: int) -> bool:
+        """Returns True while BRL warmup is active.
+
+        Warmup only ends when BOTH:
+        1) The configured warmup_episodes (e.g. 80 or 150) have been completed (episode_idx > warmup_episodes), AND
+        2) The running 20-episode survival mean has hit step_limit (1000 steps in full episodes),
+        whichever comes latest. Once warmup ends and calibrates, it remains ended.
+        """
+        if self._warmup_calibrated:
+            return False
+        warmup_eps = int(self.cfg.brl.warmup_episodes)
+        if episode_idx <= warmup_eps:
+            return True
+        req_window = min(20, max(1, warmup_eps))
+        if len(self._warmup_survival_steps) < req_window:
+            return True
+        recent_mean_steps = float(np.mean(self._warmup_survival_steps[-req_window:]))
+        return recent_mean_steps < float(step_limit)
 
     def run_episode(
         self,
@@ -66,8 +86,9 @@ class BRLTrainingOrchestrator:
         off-policy Actor-Critic updates.
         """
         brl_cfg = self.cfg.brl
-        is_warmup = episode_idx <= brl_cfg.warmup_episodes
-        is_consolidation = episode_idx > brl_cfg.brl_episodes
+        step_limit = max_steps or self.cfg.ant_morph.max_episode_steps
+        is_warmup = self._is_in_warmup(episode_idx, step_limit)
+        is_consolidation = (not is_warmup) and (episode_idx > brl_cfg.brl_episodes)
 
         # On transition out of warmup, reset EMA win rate to 50% equilibrium
         # and calibrate r_ref to the median of the last 20 warmup episode returns.
@@ -86,7 +107,7 @@ class BRLTrainingOrchestrator:
 
         if disciple_orchestrator is not None:
             d_ep = disciple_episode_idx if disciple_episode_idx is not None else episode_idx
-            d_is_warmup = d_ep <= brl_cfg.warmup_episodes
+            d_is_warmup = disciple_orchestrator._is_in_warmup(d_ep, step_limit)
             if not d_is_warmup and not disciple_orchestrator._warmup_calibrated:
                 disciple_orchestrator.win_evaluator.ema_win_rate = 0.50
                 if disciple_orchestrator._warmup_returns:
@@ -274,6 +295,9 @@ class BRLTrainingOrchestrator:
             self._warmup_returns.append(float(ep_return))
             if len(self._warmup_returns) > 20:
                 self._warmup_returns = self._warmup_returns[-20:]
+            self._warmup_survival_steps.append(int(steps))
+            if len(self._warmup_survival_steps) > 20:
+                self._warmup_survival_steps = self._warmup_survival_steps[-20:]
         win_ind, dom_score, ema_win = self.win_evaluator.evaluate_episode(
             episode_return=ep_return,
             terminated_unhealthy=unhealthy_term,
@@ -385,7 +409,6 @@ class BRLTrainingOrchestrator:
 
         if disciple_orchestrator is not None:
             d_ep = disciple_episode_idx if disciple_episode_idx is not None else episode_idx
-            d_is_warmup = d_ep <= brl_cfg.warmup_episodes
             if hasattr(disciple_orchestrator.env, "total_env_steps"):
                 disciple_orchestrator.env.total_env_steps += steps
             if hasattr(disciple_orchestrator.env, "update_return_curriculum"):
@@ -407,6 +430,11 @@ class BRLTrainingOrchestrator:
                 if len(disciple_orchestrator._warmup_returns) > 20:
                     disciple_orchestrator._warmup_returns = (
                         disciple_orchestrator._warmup_returns[-20:]
+                    )
+                disciple_orchestrator._warmup_survival_steps.append(int(steps))
+                if len(disciple_orchestrator._warmup_survival_steps) > 20:
+                    disciple_orchestrator._warmup_survival_steps = (
+                        disciple_orchestrator._warmup_survival_steps[-20:]
                     )
             d_win_ind, d_dom_score, d_ema_win = (
                 disciple_orchestrator.win_evaluator.evaluate_episode(

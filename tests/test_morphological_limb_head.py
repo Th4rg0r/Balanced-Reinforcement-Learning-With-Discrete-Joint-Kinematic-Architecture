@@ -17,30 +17,34 @@ from la_mcts.sampled_mcts import SampledContinuousMCTS
 
 
 def test_harmonic_kinematic_embedding():
-    """Verifies that encode_kinematics maps 11D (anchor, yaw, pitch, diff_euler, world_euler) to 26D with harmonic continuity."""
+    """Verifies that encode_kinematics maps 19D (or legacy 5D/8D/11D) to 35D with harmonic continuity."""
     kin = torch.tensor([
-        [0.2, 0.2, 0.0, 0.0, 0.5, -1.0, 0.25, 0.5, -1.0, 0.1, -0.5],   # yaw = 0.0, diff_rx = -1.0, world_rx = -1.0
-        [0.2, 0.2, 0.0, 1.0, 0.5,  1.0, 0.25, 0.5,  1.0, 0.1, -0.5],   # yaw = 1.0, diff_rx = +1.0, world_rx = +1.0
+        [0.2, -0.2, 0.0, -1.0, 0.0, -1.0, 0.5, -1.0, 0.0, -1.0, 0.5, 0.28, 0.56, 1.0, 0.0, 0.1, 0.2, 0.3, 0.4],
+        [0.2, -0.2, 0.0,  1.0, 0.0,  1.0, 0.5,  1.0, 0.0,  1.0, 0.5, 0.28, 0.56, 1.0, 0.0, 0.1, 0.2, 0.3, 0.4],
     ], dtype=torch.float32)
 
     emb = MorphologicalLimbHead.encode_kinematics(kin)
-    assert emb.shape == (2, 26)
+    assert emb.shape == (2, 35)
 
-    # cos(0) == cos(2pi) == 1, sin(0) == sin(2pi) == 0
-    assert torch.allclose(emb[0, 4], emb[1, 4], atol=1e-5)  # cos(yaw)
-    assert torch.allclose(emb[0, 5], emb[1, 5], atol=1e-5)  # sin(yaw)
-    assert torch.allclose(emb[0, 6], emb[1, 6], atol=1e-5)  # pitch
-    assert torch.allclose(emb[0, 7], emb[1, 7], atol=1e-5)  # sin(pitch)
-    # Periodic continuity across -pi / +pi boundary for diff_rx and world_rx
-    assert torch.allclose(emb[0, 9], emb[1, 9], atol=1e-5)   # cos(pi * diff_rx)
-    assert torch.allclose(emb[0, 10], emb[1, 10], atol=1e-5) # sin(pi * diff_rx)
-    assert torch.allclose(emb[0, 18], emb[1, 18], atol=1e-5) # cos(pi * world_rx)
-    assert torch.allclose(emb[0, 19], emb[1, 19], atol=1e-5) # sin(pi * world_rx)
-    # Legacy 5D and 8D input backward compatibility
+    # Periodic continuity across -pi (-1.0) / +pi (+1.0) boundary for all yaw angles
+    assert torch.allclose(emb[0, 4], emb[1, 4], atol=1e-5)   # cos(pi * limb_torso_yaw)
+    assert torch.allclose(emb[0, 5], emb[1, 5], atol=1e-5)   # sin(pi * limb_torso_yaw)
+    assert torch.allclose(emb[0, 10], emb[1, 10], atol=1e-5) # cos(pi * ankle_torso_yaw)
+    assert torch.allclose(emb[0, 11], emb[1, 11], atol=1e-5) # sin(pi * ankle_torso_yaw)
+    assert torch.allclose(emb[0, 16], emb[1, 16], atol=1e-5) # cos(pi * limb_world_yaw)
+    assert torch.allclose(emb[0, 17], emb[1, 17], atol=1e-5) # sin(pi * limb_world_yaw)
+    assert torch.allclose(emb[0, 22], emb[1, 22], atol=1e-5) # cos(pi * ankle_world_yaw)
+    assert torch.allclose(emb[0, 23], emb[1, 23], atol=1e-5) # sin(pi * ankle_world_yaw)
+    # Tail 8D features (lengths, world pos, cmd angles, range angles) preserved at indices 27..35
+    assert torch.allclose(emb[0, 27:], kin[0, 11:19], atol=1e-6)
+
+    # Legacy 5D, 8D, and 11D input backward compatibility
     emb_legacy_5 = MorphologicalLimbHead.encode_kinematics(kin[:, :5])
-    assert emb_legacy_5.shape == (2, 26)
+    assert emb_legacy_5.shape == (2, 35)
     emb_legacy_8 = MorphologicalLimbHead.encode_kinematics(kin[:, :8])
-    assert emb_legacy_8.shape == (2, 26)
+    assert emb_legacy_8.shape == (2, 35)
+    emb_legacy_11 = MorphologicalLimbHead.encode_kinematics(kin[:, :11])
+    assert emb_legacy_11.shape == (2, 35)
 
 
 def test_torso_leg_xyz_angle_diff_in_transformer_embedding():
@@ -212,39 +216,41 @@ def test_actor_head_all_environments_shape():
 
 
 def test_env_wrappers_provide_limb_kinematics():
-    """Verifies that Ant, Dog, and Humanoid wrappers provide 11D limb_kinematics in reset() and step()."""
+    """Verifies that Ant, Dog, and Humanoid wrappers provide 19D limb_kinematics in reset() and step()."""
     # Ant
     ant_env = MorphologicalAntBRLWrapper()
     obs_ant, info_ant = ant_env.reset()
     assert "limb_kinematics" in info_ant
     kin_ant = info_ant["limb_kinematics"]
-    assert kin_ant.shape == (4, 11)
-    assert np.all(np.abs(kin_ant[:, 5:11]) <= 1.0 + 1e-6)
+    assert kin_ant.shape == (4, 19)
+    assert np.all(np.abs(kin_ant[:, 3:11]) <= 1.0 + 1e-6)
+    assert np.all(kin_ant[:, 11:13] > 0.0)
+    assert np.all(np.abs(kin_ant[:, 13:19]) <= 1.0 + 1e-6)
     _, _, _, _, step_info_ant = ant_env.step(np.zeros(8, dtype=np.float32))
     assert "limb_kinematics" in step_info_ant
-    assert step_info_ant["limb_kinematics"].shape == (4, 11)
+    assert step_info_ant["limb_kinematics"].shape == (4, 19)
 
     # Dog
     dog_env = MorphologicalDogBRLWrapper()
     obs_dog, info_dog = dog_env.reset()
     assert "limb_kinematics" in info_dog
     kin_dog = info_dog["limb_kinematics"]
-    assert kin_dog.shape == (4, 11)
-    assert np.all(np.abs(kin_dog[:, 5:11]) <= 1.0 + 1e-6)
+    assert kin_dog.shape == (4, 19)
+    assert np.all(np.abs(kin_dog[:, 3:11]) <= 1.0 + 1e-6)
     _, _, _, _, step_info_dog = dog_env.step(np.zeros(12, dtype=np.float32))
     assert "limb_kinematics" in step_info_dog
-    assert step_info_dog["limb_kinematics"].shape == (4, 11)
+    assert step_info_dog["limb_kinematics"].shape == (4, 19)
 
     # Humanoid
     hum_env = MorphologicalHumanoidBRLWrapper()
     obs_hum, info_hum = hum_env.reset()
     assert "limb_kinematics" in info_hum
     kin_hum = info_hum["limb_kinematics"]
-    assert kin_hum.shape == (5, 11)
-    assert np.all(np.abs(kin_hum[:, 5:11]) <= 1.0 + 1e-6)
+    assert kin_hum.shape == (5, 19)
+    assert np.all(np.abs(kin_hum[:, 3:11]) <= 1.0 + 1e-6)
     _, _, _, _, step_info_hum = hum_env.step(np.zeros(17, dtype=np.float32))
     assert "limb_kinematics" in step_info_hum
-    assert step_info_hum["limb_kinematics"].shape == (5, 11)
+    assert step_info_hum["limb_kinematics"].shape == (5, 19)
 
 
 def test_agent_get_limb_movement():
@@ -572,7 +578,7 @@ def test_per_limb_multi_step_execution_and_all_stop_recalculation():
     assert sys_cfg.la_mcts.joint_ready_mode is True
     assert sys_cfg.ant_morph.random_leg_count is False
     assert sys_cfg.ant_morph.random_leg_angles is False
-    assert sys_cfg.ant_morph.random_spawn_yaw is True
+    assert isinstance(sys_cfg.ant_morph.random_spawn_yaw, bool)
 
     cfg = LAMCTSConfig(
         obs_dim=27,

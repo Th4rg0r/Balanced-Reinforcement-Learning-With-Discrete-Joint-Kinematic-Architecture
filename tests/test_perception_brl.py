@@ -323,7 +323,7 @@ def test_humanoid_wrapper_perception_integration() -> None:
         assert "perceived_tweak_vector" in info
         assert "perception_metrics" in info
         assert "limb_kinematics" in info
-        assert info["limb_kinematics"].shape == (5, 11)
+        assert info["limb_kinematics"].shape == (5, 19)
         assert "limb_kinematics_exactness" in info["perception_metrics"]
         assert "brl_metrics" in info
 
@@ -487,6 +487,7 @@ def test_orchestrator_post_warmup_calibration() -> None:
     cfg = SystemConfig()
     cfg.brl.warmup_episodes = 25
     cfg.brl.brl_episodes = 100
+    cfg.brl.min_win_velocity = 0.0
     cfg.ant_morph.max_episode_steps = 1
 
     # 25 warmup episodes + 1 post-warmup episode (return=-190 -> should win vs median(-210) if moving, or test r_ref & ema)
@@ -512,7 +513,78 @@ def test_orchestrator_post_warmup_calibration() -> None:
     # ema_win_rate was reset to 0.50 before episode 26 evaluation -> post_ret=-190.0 >= -210.5 is a WIN -> 0.525
     assert summary_26["win_indicator"] == 1
     assert abs(summary_26["ema_win_rate"] - 0.525) < 1e-6
-    # r_ref was calibrated to -210.5 and adapted slightly upward toward max(-210.5, -190*0.9=-171) since ema > 0.52
-    expected_r_ref = 0.98 * (-210.5) + 0.02 * (-171.0)
+    # r_ref was calibrated to -210.5 and adapted slightly upward toward max(-210.5, -190 * r_ref_target_mult) since ema > 0.52
+    expected_r_ref = 0.98 * (-210.5) + 0.02 * (-190.0 * cfg.brl.r_ref_target_mult)
     assert abs(summary_26["r_ref"] - expected_r_ref) < 1e-5
+
+
+def test_orchestrator_dual_condition_warmup_whichever_comes_latest() -> None:
+    """Verifies BRL warmup only ends when BOTH episode_idx > warmup_episodes AND running-20 survival hits step_limit."""
+    from brl_core.orchestrator import BRLTrainingOrchestrator
+    from brl_core.tweaker import StochasticTweakerActorCritic
+    from config import SystemConfig
+
+    class _VariableSurvivalEnv:
+        def __init__(self, survival_seq: list[int]) -> None:
+            self._survival_seq = survival_seq
+            self._ep_idx = -1
+            self._step_in_ep = 0
+
+        def reset(self, options=None):
+            self._ep_idx += 1
+            self._step_in_ep = 0
+            return np.zeros(27, dtype=np.float32), {
+                "morphology_mask": np.ones(8, dtype=np.float32),
+                "perceived_tweak_vector": np.zeros(18, dtype=np.float32),
+            }
+
+        def step(self, action):
+            self._step_in_ep += 1
+            target_s = self._survival_seq[min(self._ep_idx, len(self._survival_seq) - 1)]
+            done = self._step_in_ep >= target_s
+            return (
+                np.zeros(27, dtype=np.float32),
+                1.0,
+                done and target_s < 10,
+                done and target_s >= 10,
+                {"brl_metrics": {"x_velocity": 0.1, "total_distance": 0.1}},
+            )
+
+    class _DummyAgent:
+        def select_action(self, obs, deterministic=False, limb_kinematics=None):
+            return np.zeros(8, dtype=np.float32)
+
+        def observe_transition(self, *args, **kwargs):
+            pass
+
+        def train_step(self):
+            return {}
+
+    cfg = SystemConfig()
+    cfg.brl.warmup_episodes = 25
+    cfg.brl.brl_episodes = 100
+    cfg.brl.min_win_velocity = 0.0
+    cfg.ant_morph.max_episode_steps = 10
+
+    # Episodes 1..30 survive only 5 steps (< 10 step_limit), then episodes 31..50 survive full 10 steps.
+    # Even though warmup_episodes=25 is reached at ep 25, warmup MUST continue through ep 50
+    # because the running-20 survival only reaches 10.0 after episode 50!
+    surv_seq = [5] * 30 + [10] * 25
+    env = _VariableSurvivalEnv(surv_seq)
+    orch = BRLTrainingOrchestrator(
+        env=env,
+        agent=_DummyAgent(),
+        tweaker=StochasticTweakerActorCritic(config=cfg.brl, device="cpu"),
+        balancer=DDPGBalancer(config=cfg.brl, device="cpu"),
+        config=cfg,
+    )
+
+    for ep in range(1, 51):
+        orch.run_episode(episode_idx=ep, max_steps=10, train_agent_every=20)
+        # At ep 26..50, running-20 survival still includes 5-step episodes -> still in warmup!
+        assert orch._warmup_calibrated is False
+
+    # Episode 51: episode_idx (51) > warmup_episodes (25) AND last 20 episodes (31..50) all survived 10 steps!
+    orch.run_episode(episode_idx=51, max_steps=10, train_agent_every=20)
+    assert orch._warmup_calibrated is True
 

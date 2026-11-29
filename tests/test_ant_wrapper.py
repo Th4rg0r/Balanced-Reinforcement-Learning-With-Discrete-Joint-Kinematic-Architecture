@@ -678,7 +678,7 @@ def test_random_training_leg_count_sector_angles_and_spawn_yaw() -> None:
             mask = info["morphology_mask"]
             assert np.all(mask[: 2 * n_legs] == 1.0)
             assert np.all(mask[2 * n_legs :] == 0.0)
-            assert info["limb_kinematics"].shape == (n_legs, 11)
+            assert info["limb_kinematics"].shape == (n_legs, 19)
 
             # Verify each leg angle belongs to a distinct sector of width 2*pi / n_legs
             leg_angles = info["leg_angles"]
@@ -776,6 +776,92 @@ def test_upside_down_time_limit_and_penalty() -> None:
             _, rew_eval, term_eval, _, info_eval = wrapper.step(zero_act)
             assert info_eval["upside_down_terminated"] is False
             assert rew_eval == pytest.approx(info_eval["raw_env_reward"], abs=1e-5)
+    finally:
+        wrapper.close()
+
+
+def test_current_geometry_19d_limb_kinematics() -> None:
+    """Verifies all 19D current-geometry limb kinematics: torso-relative anchor signs, limb/ankle torso & world angles, lengths, world horizontal position, and command angles."""
+    import math
+    import mujoco
+
+    wrapper = MorphologicalAntBRLWrapper(
+        env_id="Ant-v5",
+        use_contact_forces=False,
+        random_leg_count=False,
+        random_leg_angles=False,
+        random_spawn_yaw=False,
+    )
+    try:
+        # 1. Exact cardinal legs at 0 deg (Front), 90 deg (Left in MuJoCo +Y -> -90 deg in Right+), 180 deg (Back), 270 deg (-Y -> +90 deg Right)
+        wrapper._rebuild_xml_model(
+            np.zeros(18, dtype=np.float64),
+            num_legs=4,
+            leg_angles=[0.0, math.pi / 2.0, math.pi, 3.0 * math.pi / 2.0],
+        )
+        wrapper.mj_data.qpos[:] = wrapper._init_qpos
+        # Set hip = 0 deg, ankle = 90 deg (pointing straight vertical down relative to torso!)
+        for i in range(4):
+            wrapper.mj_data.qpos[7 + 2 * i] = 0.0
+            wrapper.mj_data.qpos[7 + 2 * i + 1] = math.pi / 2.0
+        mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+
+        kin = wrapper.get_limb_kinematics()
+        assert kin.shape == (4, 19)
+
+        # Anchor positions (0..2): front (+x) > 0, back (-x) < 0; right (-y) > 0, left (+y) < 0
+        assert kin[0, 0] > 0.20 and abs(kin[0, 1]) < 1e-5  # Leg 1: exact front
+        assert abs(kin[1, 0]) < 1e-5 and kin[1, 1] < -0.20  # Leg 2: exact left (right_coord < 0)
+        assert kin[2, 0] < -0.20 and abs(kin[2, 1]) < 1e-5  # Leg 3: exact back (fwd_coord < 0)
+        assert abs(kin[3, 0]) < 1e-5 and kin[3, 1] > 0.20   # Leg 4: exact right (right_coord > 0)
+
+        # 1st segment (limb) torso-relative yaw (col 3) & pitch (col 4):
+        # 0 deg -> 0.0 (front), -90 deg -> -0.5 (left), +/-180 deg -> +/-1.0 (back), +90 deg -> +0.5 (right)
+        assert kin[0, 3] == pytest.approx(0.0, abs=1e-4)
+        assert kin[1, 3] == pytest.approx(-0.5, abs=1e-4)
+        assert abs(kin[2, 3]) == pytest.approx(1.0, abs=1e-4)
+        assert kin[3, 3] == pytest.approx(0.5, abs=1e-4)
+        # Horizontal upper limbs have pitch == 0.0 (0 deg)
+        assert np.allclose(kin[:, 4], 0.0, atol=1e-4)
+
+        # 2nd segment (ankle) torso-relative pitch (col 6): pointing straight down = +90 deg -> +0.5
+        assert np.allclose(kin[:, 6], 0.5, atol=1e-4)
+
+        # Lengths (cols 11, 12): nominal limb_length = 0.2 * sqrt(2) = 0.2828427, ankle_length = 0.5656854
+        assert np.allclose(kin[:, 11], 0.2 * math.sqrt(2.0), atol=1e-4)
+        assert np.allclose(kin[:, 12], 0.4 * math.sqrt(2.0), atol=1e-4)
+
+        # World-forward & torso-center horizontal limb positions (cols 13, 14):
+        # Leg 1 (front): (+1, 0), Leg 2 (left): (0, -1), Leg 3 (back): (-1, 0), Leg 4 (right): (0, +1)
+        assert kin[0, 13] == pytest.approx(1.0, abs=1e-4) and kin[0, 14] == pytest.approx(0.0, abs=1e-4)
+        assert kin[1, 13] == pytest.approx(0.0, abs=1e-4) and kin[1, 14] == pytest.approx(-1.0, abs=1e-4)
+        assert kin[2, 13] == pytest.approx(-1.0, abs=1e-4) and kin[2, 14] == pytest.approx(0.0, abs=1e-4)
+        assert kin[3, 13] == pytest.approx(0.0, abs=1e-4) and kin[3, 14] == pytest.approx(1.0, abs=1e-4)
+
+        # Rotate torso by +90 deg around world Z (torso now faces world Left/+Y, so Leg 4 [torso Right] points World Forward/+X!)
+        wrapper.mj_data.qpos[3:7] = np.array(
+            [math.cos(math.pi / 4.0), 0.0, 0.0, math.sin(math.pi / 4.0)], dtype=np.float64
+        )
+        mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+        kin_rot = wrapper.get_limb_kinematics()
+        # Torso-relative yaw of Leg 4 is still +0.5 (+90 deg right of torso),
+        # but World-relative yaw (col 7) and World horizontal position (cols 13, 14) of Leg 4 is now 0.0 (World Forward, +1, 0)!
+        assert kin_rot[3, 3] == pytest.approx(0.5, abs=1e-4)
+        assert kin_rot[3, 7] == pytest.approx(0.0, abs=1e-4)
+        assert kin_rot[3, 13] == pytest.approx(1.0, abs=1e-4)
+        assert kin_rot[3, 14] == pytest.approx(0.0, abs=1e-4)
+
+        # Command angles (cols 15, 16) & range angles (cols 17, 18):
+        # Set hip = +15 deg (midpoint 0 deg, range [-30, 30]) and ankle = 65 deg (midpoint 50 deg, range [30, 70])
+        for i in range(4):
+            wrapper.mj_data.qpos[7 + 2 * i] = math.radians(15.0)
+            wrapper.mj_data.qpos[7 + 2 * i + 1] = math.radians(65.0)
+        mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+        kin_cmd = wrapper.get_limb_kinematics()
+        assert np.allclose(kin_cmd[:, 15], 15.0 / 90.0, atol=1e-4)
+        assert np.allclose(kin_cmd[:, 16], 15.0 / 90.0, atol=1e-4)
+        assert np.allclose(kin_cmd[:, 17], 15.0 / 30.0, atol=1e-4)
+        assert np.allclose(kin_cmd[:, 18], 15.0 / 20.0, atol=1e-4)
     finally:
         wrapper.close()
 

@@ -66,6 +66,35 @@ def compute_leg_world_euler_norm(
     )
 
 
+def compute_segment_angles_norm(
+    vec_3d: np.ndarray,
+) -> Tuple[float, float]:
+    """Computes normalized (yaw, down_pitch) in [-1, 1] from a 3D segment vector (vx, vy, vz).
+
+    Conventions (for both torso-relative and world-relative frames where +X is forward,
+    +Y is left / -Y is right, +Z is up / -Z is down):
+    - yaw_norm = atan2(-vy, vx) / pi in [-1, 1]:
+      0 deg (0.0) = exact front/forward (+X),
+      +90 deg (+0.5) = exact right (-Y),
+      -90 deg (-0.5) = exact left (+Y),
+      +/-180 deg (+/-1.0) = exact back/backward (-X).
+    - pitch_norm = atan2(-vz, sqrt(vx^2 + vy^2)) / pi in [-0.5, 0.5]:
+      0 deg (0.0) = exact horizontal (vz = 0),
+      +90 deg (+0.5) = exact vertical down (-Z),
+      -90 deg (-0.5) = exact vertical up (+Z).
+    """
+    v = np.asarray(vec_3d, dtype=np.float64).ravel()
+    vx = float(v[0]) if v.size > 0 else 0.0
+    vy = float(v[1]) if v.size > 1 else 0.0
+    vz = float(v[2]) if v.size > 2 else 0.0
+    r_xy = math.hypot(vx, vy)
+    if r_xy <= 1e-8 and abs(vz) <= 1e-8:
+        return 0.0, 0.0
+    yaw_norm = float(math.atan2(-vy, vx) / math.pi) if r_xy > 1e-8 else 0.0
+    pitch_norm = float(math.atan2(-vz, r_xy) / math.pi)
+    return yaw_norm, pitch_norm
+
+
 @dataclass
 class ModalitySliceSpec:
     """Specifies observation indices corresponding to distinct sensor modalities."""
@@ -550,7 +579,7 @@ class PerceptionDistortionFilter:
 
         distorted = kin.copy()
 
-        # 1. Distort Limb Anchor Positions (x, y, z) via w[12]
+        # 1. Distort Limb Anchor Positions (x, y, z) and Segment Lengths (11:13) via w[12]
         if self._limb_pos_bias_std > 1e-6 or self._step_limb_pos_noise_std > 1e-6:
             pos_noise = (
                 self._rng.normal(0.0, self._step_limb_pos_noise_std, size=(n_limbs, 3)).astype(np.float32)
@@ -558,8 +587,17 @@ class PerceptionDistortionFilter:
                 else np.zeros((n_limbs, 3), dtype=np.float32)
             )
             distorted[:, 0:3] = kin[:, 0:3] + self._limb_pos_bias + pos_noise
+            if kin.shape[1] >= 13:
+                len_noise = (
+                    self._rng.normal(0.0, self._step_limb_pos_noise_std, size=(n_limbs, 2)).astype(np.float32)
+                    if self._step_limb_pos_noise_std > 1e-6
+                    else np.zeros((n_limbs, 2), dtype=np.float32)
+                )
+                distorted[:, 11:13] = np.maximum(
+                    0.02, kin[:, 11:13] + self._limb_pos_bias[:, :2] * 0.5 + len_noise
+                )
 
-        # 2. Distort Limb Pointing Direction (yaw, pitch), Torso-Leg Angle Diffs (5:8), & World Orientation (8:11) via w[13]
+        # 2. Distort Limb Pointing / Angular Features via w[13]
         if self._limb_rot_bias_std > 1e-6 or self._step_limb_rot_noise_std > 1e-6:
             rot_noise = (
                 self._rng.normal(0.0, self._step_limb_rot_noise_std, size=(n_limbs, 2)).astype(np.float32)
@@ -568,8 +606,12 @@ class PerceptionDistortionFilter:
             )
             raw_yaw = kin[:, 3] + self._limb_rot_bias[:, 0] + rot_noise[:, 0]
             raw_pitch = kin[:, 4] + self._limb_rot_bias[:, 1] + rot_noise[:, 1]
-            distorted[:, 3] = raw_yaw % 1.0
-            distorted[:, 4] = np.clip(raw_pitch, 0.0, 1.0)
+            if kin.shape[1] >= 19:
+                distorted[:, 3] = ((raw_yaw + 1.0) % 2.0) - 1.0
+                distorted[:, 4] = np.clip(raw_pitch, -1.0, 1.0)
+            else:
+                distorted[:, 3] = raw_yaw % 1.0
+                distorted[:, 4] = np.clip(raw_pitch, 0.0, 1.0)
             if kin.shape[1] >= 8:
                 diff_noise = (
                     self._rng.normal(0.0, self._step_limb_rot_noise_std, size=(n_limbs, 3)).astype(np.float32)
@@ -586,6 +628,13 @@ class PerceptionDistortionFilter:
                 )
                 raw_world = kin[:, 8:11] + self._limb_world_rot_bias + world_noise
                 distorted[:, 8:11] = ((raw_world + 1.0) % 2.0) - 1.0
+            if kin.shape[1] >= 19:
+                extra_noise = (
+                    self._rng.normal(0.0, self._step_limb_rot_noise_std, size=(n_limbs, 6)).astype(np.float32)
+                    if self._step_limb_rot_noise_std > 1e-6
+                    else np.zeros((n_limbs, 6), dtype=np.float32)
+                )
+                distorted[:, 13:19] = np.clip(kin[:, 13:19] + extra_noise, -1.0, 1.0)
 
         # Telemetry
         pos_sq_err = float(np.mean(np.square(distorted[:, 0:3] - kin[:, 0:3])))

@@ -16,6 +16,7 @@ from brl_core.perception import (
     ModalitySliceSpec,
     PerceptionDistortionFilter,
     compute_leg_world_euler_norm,
+    compute_segment_angles_norm,
     compute_torso_leg_angle_diff,
 )
 
@@ -420,7 +421,19 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         return np.clip(noisy_obs, -100.0, 100.0).astype(np.float32)
 
     def get_limb_kinematics(self) -> np.ndarray:
-        """Computes body-relative anchor (x,y,z) and instantaneous pointing (yaw, pitch) for all legs."""
+        """Computes 19D current-geometry limb kinematics per leg (ignoring default mount stick).
+
+        Columns per leg:
+        0..2:  [anchor_fwd, anchor_right, anchor_up] torso-relative 3D anchor (+fwd=front, +right=right, +up=up)
+        3..4:  [limb_torso_yaw, limb_torso_pitch] 1st segment (upper limb) torso-relative current angles in [-1, 1]
+        5..6:  [ankle_torso_yaw, ankle_torso_pitch] 2nd segment (ankle) torso-relative current angles in [-1, 1]
+        7..8:  [limb_world_yaw, limb_world_pitch] 1st segment (upper limb) world-relative current angles in [-1, 1]
+        9..10: [ankle_world_yaw, ankle_world_pitch] 2nd segment (ankle) world-relative current angles in [-1, 1]
+        11..12: [limb_length, ankle_length] physical lengths of 1st segment (limb) and 2nd segment (ankle) in meters
+        13..14: [world_pos_fwd, world_pos_right] horizontal limb position relative to torso center & world forward in [-1, 1]
+        15..16: [cmd_hip_norm, cmd_ankle_norm] equivalent 2nd-network command angles in [-1, 1] to hold current position
+        17..18: [range_hip_norm, range_ankle_norm] current joint angles normalized to [-1, 1] across [r_min, r_max]
+        """
         model = self.mj_model
         data = self.mj_data
         torso_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "torso")
@@ -428,54 +441,108 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
             torso_id = 1
         torso_xpos = data.xpos[torso_id]
         torso_xmat = data.xmat[torso_id].reshape(3, 3)
+        joint_ranges = self.get_joint_ranges_rad()
+        qpos = data.qpos.ravel()
 
         k_list = []
         for i in range(1, self.current_num_legs + 1):
             a_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"aux_{i}")
             f_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"foot_{i}")
+            q_idx = 7 + 2 * (i - 1)
+            if q_idx + 1 < qpos.size:
+                q_hip = float(qpos[q_idx])
+                q_ankle = float(qpos[q_idx + 1])
+            else:
+                q_hip, q_ankle = 0.0, math.radians(50.0)
+
+            r_hip_min, r_hip_max = float(joint_ranges[i - 1, 0, 0]), float(joint_ranges[i - 1, 0, 1])
+            r_ank_min, r_ank_max = float(joint_ranges[i - 1, 1, 0]), float(joint_ranges[i - 1, 1, 1])
+            mid_hip = 0.5 * (r_hip_min + r_hip_max)
+            mid_ank = 0.5 * (r_ank_min + r_ank_max)
+            half_hip = max(0.5 * (r_hip_max - r_hip_min), 1e-6)
+            half_ank = max(0.5 * (r_ank_max - r_ank_min), 1e-6)
+
+            cmd_hip_norm = float(np.clip((q_hip - mid_hip) / (0.5 * math.pi), -1.0, 1.0))
+            cmd_ankle_norm = float(np.clip((q_ankle - mid_ank) / (0.5 * math.pi), -1.0, 1.0))
+            range_hip_norm = float(np.clip((q_hip - mid_hip) / half_hip, -1.0, 1.0))
+            range_ankle_norm = float(np.clip((q_ankle - mid_ank) / half_ank, -1.0, 1.0))
+
             if a_id >= 0 and f_id >= 0:
-                a_pos = torso_xmat.T @ (data.xpos[a_id] - torso_xpos)
-                d_pos = torso_xmat.T @ (data.xipos[f_id] - torso_xpos)
-                v = d_pos - a_pos
-                u = v / max(float(np.linalg.norm(v)), 1e-6)
-                yaw = float((np.arctan2(u[1], u[0]) + np.pi) / (2.0 * np.pi)) % 1.0
-                pitch = float((np.arcsin(np.clip(u[2], -1.0, 1.0)) + np.pi / 2.0) / np.pi)
-                diff_rx, diff_ry, diff_rz = compute_torso_leg_angle_diff(
-                    torso_xmat, data.xmat[f_id]
-                )
-                world_rx, world_ry, world_rz = compute_leg_world_euler_norm(
-                    data.xmat[f_id]
-                )
+                a_torso = torso_xmat.T @ (data.xpos[a_id] - torso_xpos)
+                anchor_fwd = float(a_torso[0])
+                anchor_right = float(-a_torso[1])
+                anchor_up = float(a_torso[2])
+
+                # 1st segment (upper limb: hip aux_i -> ankle joint foot_i)
+                v_limb_world = data.xpos[f_id] - data.xpos[a_id]
+                limb_length = float(np.linalg.norm(v_limb_world))
+                v_limb_torso = torso_xmat.T @ v_limb_world
+
+                # 2nd segment (ankle: ankle joint foot_i -> foot tip via COM midpoint xipos[foot_i])
+                v_ankle_world = 2.0 * (data.xipos[f_id] - data.xpos[f_id])
+                ankle_length = float(np.linalg.norm(v_ankle_world))
+                v_ankle_torso = torso_xmat.T @ v_ankle_world
+
+                limb_torso_yaw, limb_torso_pitch = compute_segment_angles_norm(v_limb_torso)
+                ankle_torso_yaw, ankle_torso_pitch = compute_segment_angles_norm(v_ankle_torso)
+                limb_world_yaw, limb_world_pitch = compute_segment_angles_norm(v_limb_world)
+                ankle_world_yaw, ankle_world_pitch = compute_segment_angles_norm(v_ankle_world)
+
+                # Current horizontal position of the limb relative to torso center & world forward (+X=fwd, -Y=right)
+                rel_limb_world = data.xpos[f_id] - torso_xpos
+                r_xy = max(math.hypot(float(rel_limb_world[0]), float(rel_limb_world[1])), 1e-6)
+                world_pos_fwd = float(np.clip(float(rel_limb_world[0]) / r_xy, -1.0, 1.0))
+                world_pos_right = float(np.clip(-float(rel_limb_world[1]) / r_xy, -1.0, 1.0))
+
                 k_list.append(
                     [
-                        float(a_pos[0]),
-                        float(a_pos[1]),
-                        float(a_pos[2]),
-                        yaw,
-                        pitch,
-                        diff_rx,
-                        diff_ry,
-                        diff_rz,
-                        world_rx,
-                        world_ry,
-                        world_rz,
+                        anchor_fwd,
+                        anchor_right,
+                        anchor_up,
+                        limb_torso_yaw,
+                        limb_torso_pitch,
+                        ankle_torso_yaw,
+                        ankle_torso_pitch,
+                        limb_world_yaw,
+                        limb_world_pitch,
+                        ankle_world_yaw,
+                        ankle_world_pitch,
+                        limb_length,
+                        ankle_length,
+                        world_pos_fwd,
+                        world_pos_right,
+                        cmd_hip_norm,
+                        cmd_ankle_norm,
+                        range_hip_norm,
+                        range_ankle_norm,
                     ]
                 )
             else:
                 angle = (float(i - 1) / float(self.current_num_legs)) * 2.0 * math.pi
+                c_a = math.cos(angle)
+                s_a = -math.sin(angle)
+                yaw_n = float(math.atan2(s_a, c_a) / math.pi)
                 k_list.append(
                     [
-                        0.2 * math.cos(angle),
-                        0.2 * math.sin(angle),
+                        0.2 * c_a,
+                        0.2 * s_a,
                         0.0,
-                        (angle / (2.0 * math.pi)) % 1.0,
-                        0.5,
+                        yaw_n,
                         0.0,
+                        yaw_n,
+                        0.25,
+                        yaw_n,
                         0.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                        0.0,
+                        yaw_n,
+                        0.25,
+                        0.2828427,
+                        0.5656854,
+                        c_a,
+                        s_a,
+                        cmd_hip_norm,
+                        cmd_ankle_norm,
+                        range_hip_norm,
+                        range_ankle_norm,
                     ]
                 )
         return np.array(k_list, dtype=np.float32)

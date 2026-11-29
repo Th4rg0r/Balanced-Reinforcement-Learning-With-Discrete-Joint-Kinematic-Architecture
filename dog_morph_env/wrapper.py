@@ -15,6 +15,7 @@ from brl_core.perception import (
     ModalitySliceSpec,
     PerceptionDistortionFilter,
     compute_leg_world_euler_norm,
+    compute_segment_angles_norm,
     compute_torso_leg_angle_diff,
 )
 
@@ -307,7 +308,7 @@ class MorphologicalDogBRLWrapper(gym.Env):
         return np.clip(noisy_obs, -100.0, 100.0).astype(np.float32)
 
     def get_limb_kinematics(self) -> np.ndarray:
-        """Computes body-relative anchor (x,y,z) and instantaneous pointing (yaw, pitch) for 4 legs."""
+        """Computes 19D current-geometry limb kinematics for 4 legs."""
         torso_xpos = self.data.xpos[self.torso_body_id]
         torso_xmat = self.data.xmat[self.torso_body_id].reshape(3, 3)
         legs = ["fr", "fl", "rr", "rl"]
@@ -316,35 +317,78 @@ class MorphologicalDogBRLWrapper(gym.Env):
             a_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, f"{l}_hip")
             f_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, f"{l}_calf")
             if a_id >= 0 and f_id >= 0:
-                a_pos = torso_xmat.T @ (self.data.xpos[a_id] - torso_xpos)
-                d_pos = torso_xmat.T @ (self.data.xpos[f_id] - torso_xpos)
-                v = d_pos - a_pos
-                u = v / max(float(np.linalg.norm(v)), 1e-6)
-                yaw = float((np.arctan2(u[1], u[0]) + np.pi) / (2.0 * np.pi)) % 1.0
-                pitch = float((np.arcsin(np.clip(u[2], -1.0, 1.0)) + np.pi / 2.0) / np.pi)
-                diff_rx, diff_ry, diff_rz = compute_torso_leg_angle_diff(
-                    torso_xmat, self.data.xmat[f_id]
-                )
-                world_rx, world_ry, world_rz = compute_leg_world_euler_norm(
-                    self.data.xmat[f_id]
-                )
+                a_torso = torso_xmat.T @ (self.data.xpos[a_id] - torso_xpos)
+                anchor_fwd = float(a_torso[0])
+                anchor_right = float(-a_torso[1])
+                anchor_up = float(a_torso[2])
+
+                v_limb_world = self.data.xpos[f_id] - self.data.xpos[a_id]
+                limb_length = float(np.linalg.norm(v_limb_world))
+                v_limb_torso = torso_xmat.T @ v_limb_world
+
+                v_ankle_world = 2.0 * (self.data.xipos[f_id] - self.data.xpos[f_id])
+                if float(np.linalg.norm(v_ankle_world)) <= 1e-6:
+                    v_ankle_world = v_limb_world
+                ankle_length = float(np.linalg.norm(v_ankle_world))
+                v_ankle_torso = torso_xmat.T @ v_ankle_world
+
+                limb_torso_yaw, limb_torso_pitch = compute_segment_angles_norm(v_limb_torso)
+                ankle_torso_yaw, ankle_torso_pitch = compute_segment_angles_norm(v_ankle_torso)
+                limb_world_yaw, limb_world_pitch = compute_segment_angles_norm(v_limb_world)
+                ankle_world_yaw, ankle_world_pitch = compute_segment_angles_norm(v_ankle_world)
+
+                rel_limb_world = self.data.xpos[f_id] - torso_xpos
+                r_xy = max(math.hypot(float(rel_limb_world[0]), float(rel_limb_world[1])), 1e-6)
+                world_pos_fwd = float(np.clip(float(rel_limb_world[0]) / r_xy, -1.0, 1.0))
+                world_pos_right = float(np.clip(-float(rel_limb_world[1]) / r_xy, -1.0, 1.0))
+
                 k_list.append(
                     [
-                        float(a_pos[0]),
-                        float(a_pos[1]),
-                        float(a_pos[2]),
-                        yaw,
-                        pitch,
-                        diff_rx,
-                        diff_ry,
-                        diff_rz,
-                        world_rx,
-                        world_ry,
-                        world_rz,
+                        anchor_fwd,
+                        anchor_right,
+                        anchor_up,
+                        limb_torso_yaw,
+                        limb_torso_pitch,
+                        ankle_torso_yaw,
+                        ankle_torso_pitch,
+                        limb_world_yaw,
+                        limb_world_pitch,
+                        ankle_world_yaw,
+                        ankle_world_pitch,
+                        limb_length,
+                        ankle_length,
+                        world_pos_fwd,
+                        world_pos_right,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
                     ]
                 )
             else:
-                k_list.append([0.188, -0.08, 0.0, 0.064, 0.286, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                k_list.append(
+                    [
+                        0.188,
+                        0.08,
+                        0.0,
+                        0.0,
+                        0.25,
+                        0.0,
+                        0.25,
+                        0.0,
+                        0.25,
+                        0.0,
+                        0.25,
+                        0.21,
+                        0.21,
+                        0.92,
+                        0.39,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ]
+                )
         return np.array(k_list, dtype=np.float32)
 
     def reset(
