@@ -725,14 +725,14 @@ def test_random_training_leg_count_sector_angles_and_spawn_yaw() -> None:
 
 
 def test_upside_down_time_limit_and_penalty() -> None:
-    """Verifies training-only upside_down_time_limit termination and upside_down_penalty deduction."""
+    """Verifies training-only upside_down_time_limit termination and identical crash/flip penalty deduction in pure-velocity and normal modes."""
     import mujoco
 
     wrapper = MorphologicalAntBRLWrapper(
         max_action_capacity=12,
         fixed_action_space=True,
         upside_down_time_limit=0.10,  # 2 steps at dt=0.05s
-        upside_down_penalty=10.0,
+        upside_down_penalty=50.0,
         pure_velocity_reward_mode=True,
         random_leg_count=False,
         random_leg_angles=False,
@@ -763,10 +763,34 @@ def test_upside_down_time_limit_and_penalty() -> None:
         assert info2["upside_down_terminated"] is True
         assert info2["brl_metrics"]["upside_down_terminated"] is True
         assert term2 is True
-        assert rew2 == pytest.approx(info2["pure_vel_reward"] - 10.0, abs=1e-5)
+        assert rew2 == pytest.approx(info2["pure_vel_reward"] - 50.0, abs=1e-5)
         assert info2["agent_reward"] == pytest.approx(rew2, abs=1e-5)
 
-        # 2. Eval mode (eval_mode=True): same inverted state does NOT trigger upside_down_terminated or penalty
+        # 2. Environment crash (terminated=True from Ant-v5 healthy_z_range) in pure_velocity_reward_mode=True
+        wrapper.reset(seed=42, options={"eval_mode": False})
+        wrapper.mj_data.qpos[2] = 2.0  # above healthy_z_range[1] -> env crash
+        wrapper.mj_data.qvel[:] = 0.0
+        mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+        _, rew_crash_pv, term_crash_pv, _, info_crash_pv = wrapper.step(zero_act)
+        assert term_crash_pv is True
+        assert info_crash_pv["upside_down_terminated"] is False
+        assert rew_crash_pv == pytest.approx(info_crash_pv["pure_vel_reward"] - 50.0, abs=1e-5)
+        assert info_crash_pv["agent_reward"] == pytest.approx(rew_crash_pv, abs=1e-5)
+
+        # 3. Environment crash (terminated=True from Ant-v5) in normal mode (pure_velocity_reward_mode=False)
+        wrapper.pure_velocity_reward_mode = False
+        wrapper.reset(seed=42, options={"eval_mode": False})
+        wrapper.mj_data.qpos[2] = 2.0  # above healthy_z_range[1] -> env crash
+        wrapper.mj_data.qvel[:] = 0.0
+        mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+        _, rew_crash_norm, term_crash_norm, _, info_crash_norm = wrapper.step(zero_act)
+        assert term_crash_norm is True
+        assert info_crash_norm["upside_down_terminated"] is False
+        assert rew_crash_norm == pytest.approx(info_crash_norm["raw_env_reward"] - 50.0, abs=1e-5)
+        assert info_crash_norm["agent_reward"] == pytest.approx(rew_crash_norm, abs=1e-5)
+        wrapper.pure_velocity_reward_mode = True
+
+        # 4. Eval mode (eval_mode=True): neither inverted state nor env crash subtracts training penalty
         wrapper.reset(seed=42, options={"eval_mode": True})
         for _ in range(3):
             wrapper.mj_data.qpos[2] = 0.55

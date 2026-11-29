@@ -149,8 +149,8 @@ class AntMorphConfig:
     forward_return_ref: float = 5000.0
     vel_std_threshold: float = 0.15
     vel_shift_factor: float = 3000.0
-    upside_down_time_limit: float = 2.0
-    upside_down_penalty: float = 100.0
+    upside_down_time_limit: float = 0.5
+    upside_down_penalty: float = 25.0
     min_healthy_vel: float = 0.10
     stationary_penalty_coef: float = 1.50
     stationary_vel_window: int = 20

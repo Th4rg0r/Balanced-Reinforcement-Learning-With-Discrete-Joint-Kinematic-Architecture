@@ -1025,9 +1025,10 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         ):
             upside_down_terminated = True
             terminated = True
-            if self.upside_down_penalty > 0.0:
-                agent_reward -= float(self.upside_down_penalty)
-                reward = agent_reward
+
+        if not self._eval_mode and terminated and self.upside_down_penalty > 0.0:
+            agent_reward -= float(self.upside_down_penalty)
+            reward = agent_reward
 
         canonical_obs = self._get_canonical_obs()
         # Guard against non-finite physics states under extreme combined disturbances
