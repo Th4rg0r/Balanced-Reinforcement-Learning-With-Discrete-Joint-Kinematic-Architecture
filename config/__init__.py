@@ -26,7 +26,8 @@ class LAMCTSConfig:
     num_torque_peaks: int = 4
     num_peaks: int = 4
     angle_tolerance_deg: float = 5.0
-    max_limb_action_steps: int = 12
+    max_limb_action_steps: int = 0
+    action_prob_drop_threshold: float = 0.10
     log_std_bounds: Tuple[float, float] = (-1.5, 0.25)
     use_categorical_critic: bool = True
     support_min: int = -150

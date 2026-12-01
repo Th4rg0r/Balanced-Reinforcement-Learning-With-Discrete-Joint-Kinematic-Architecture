@@ -187,7 +187,7 @@ class MorphologicalLimbHead(nn.Module):
         self.log_std_bounds = log_std_bounds
         self.n_heads = n_heads
 
-        # 35D geometric query embedding from 19D per-limb kinematics:
+        # 36D geometric query embedding from 20D per-limb kinematics:
         # - 3D anchor: [anchor_fwd, anchor_right, anchor_up]
         # - 24D harmonic angles (8 angles x [a, cos(pi*a), sin(pi*a)]):
         #   limb_torso_yaw, limb_torso_pitch, ankle_torso_yaw, ankle_torso_pitch,
@@ -196,7 +196,8 @@ class MorphologicalLimbHead(nn.Module):
         # - 2D world-forward & torso-center horizontal pos: [world_pos_fwd, world_pos_right]
         # - 2D equivalent command angles: [cmd_hip_norm, cmd_ankle_norm]
         # - 2D min-max range angles: [range_hip_norm, range_ankle_norm]
-        self.geom_dim = 35
+        # - 1D normalized ankle-tip height above lowest ankle tip: [tip_height_norm]
+        self.geom_dim = 36
 
         # Project global latent z_t and per-limb kinematics into shared token dimension
         self.global_proj = nn.Sequential(
@@ -277,7 +278,7 @@ class MorphologicalLimbHead(nn.Module):
 
     @staticmethod
     def encode_kinematics(kinematics: torch.Tensor) -> torch.Tensor:
-        """Projects (..., 19) current-geometry limb kinematics (or legacy 5D/8D/11D) into (..., 35) harmonic representation."""
+        """Projects (..., 20) current-geometry limb kinematics (or legacy 5D/8D/11D/19D) into (..., 36) harmonic representation."""
         d_in = int(kinematics.shape[-1])
         x = kinematics[..., 0:1]
         y = kinematics[..., 1:2]
@@ -285,7 +286,7 @@ class MorphologicalLimbHead(nn.Module):
         a3 = kinematics[..., 3:4]
         a4 = kinematics[..., 4:5]
 
-        # In 19D current-geometry mode, all 8 angles (indices 3..10) are in [-1, 1] scaled by pi.
+        # In >=19D current-geometry mode, all 8 angles (indices 3..10) are in [-1, 1] scaled by pi.
         # In legacy <=11D mode, index 3 (yaw) was in [0, 1] scaled by 2*pi.
         rad3 = (math.pi * a3) if d_in >= 19 else (2.0 * math.pi * a3)
         rad4 = math.pi * a4
@@ -308,16 +309,29 @@ class MorphologicalLimbHead(nn.Module):
             a9 = torch.zeros_like(x)
             a10 = torch.zeros_like(x)
 
-        if d_in >= 19:
-            tail_8d = kinematics[..., 11:19]
+        if d_in >= 20:
+            tail_9d = kinematics[..., 11:20]
         elif d_in > 11:
-            pad_w = 19 - d_in
-            tail_8d = torch.cat(
-                [kinematics[..., 11:d_in], torch.zeros(*kinematics.shape[:-1], pad_w, dtype=kinematics.dtype, device=kinematics.device)],
+            pad_w = 20 - d_in
+            tail_9d = torch.cat(
+                [
+                    kinematics[..., 11:d_in],
+                    torch.zeros(
+                        *kinematics.shape[:-1],
+                        pad_w,
+                        dtype=kinematics.dtype,
+                        device=kinematics.device,
+                    ),
+                ],
                 dim=-1,
             )
         else:
-            tail_8d = torch.zeros(*kinematics.shape[:-1], 8, dtype=kinematics.dtype, device=kinematics.device)
+            tail_9d = torch.zeros(
+                *kinematics.shape[:-1],
+                9,
+                dtype=kinematics.dtype,
+                device=kinematics.device,
+            )
 
         rad5 = math.pi * a5
         rad6 = math.pi * a6
@@ -337,7 +351,7 @@ class MorphologicalLimbHead(nn.Module):
                 a8, torch.cos(rad8), torch.sin(rad8),
                 a9, torch.cos(rad9), torch.sin(rad9),
                 a10, torch.cos(rad10), torch.sin(rad10),
-                tail_8d,
+                tail_9d,
             ],
             dim=-1,
         )
@@ -782,10 +796,10 @@ class MultiPeakGMMActorHead(nn.Module):
             self.default_joint_counts = [2, 2, 2, 2]
             max_j = 2
             def_kin = torch.tensor([
-                [ 0.2, -0.2, 0.0, -0.25, 0.0, -0.25, 0.25, -0.25, 0.0, -0.25, 0.25, 0.2828, 0.5657,  0.7071, -0.7071, 0.0, 0.0, 0.0, 0.0],
-                [-0.2, -0.2, 0.0, -0.75, 0.0, -0.75, 0.25, -0.75, 0.0, -0.75, 0.25, 0.2828, 0.5657, -0.7071, -0.7071, 0.0, 0.0, 0.0, 0.0],
-                [-0.2,  0.2, 0.0,  0.75, 0.0,  0.75, 0.25,  0.75, 0.0,  0.75, 0.25, 0.2828, 0.5657, -0.7071,  0.7071, 0.0, 0.0, 0.0, 0.0],
-                [ 0.2,  0.2, 0.0,  0.25, 0.0,  0.25, 0.25,  0.25, 0.0,  0.25, 0.25, 0.2828, 0.5657,  0.7071,  0.7071, 0.0, 0.0, 0.0, 0.0],
+                [ 0.2, -0.2, 0.0, -0.25, 0.0, -0.25, 0.25, -0.25, 0.0, -0.25, 0.25, 0.2828, 0.5657,  0.7071, -0.7071, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [-0.2, -0.2, 0.0, -0.75, 0.0, -0.75, 0.25, -0.75, 0.0, -0.75, 0.25, 0.2828, 0.5657, -0.7071, -0.7071, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [-0.2,  0.2, 0.0,  0.75, 0.0,  0.75, 0.25,  0.75, 0.0,  0.75, 0.25, 0.2828, 0.5657, -0.7071,  0.7071, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [ 0.2,  0.2, 0.0,  0.25, 0.0,  0.25, 0.25,  0.25, 0.0,  0.25, 0.25, 0.2828, 0.5657,  0.7071,  0.7071, 0.0, 0.0, 0.0, 0.0, 0.0],
             ], dtype=torch.float32)
         elif action_dim == 12:
             # Dog / Hexapod (4 legs * 3 joints, or 6 legs * 2 joints)
@@ -793,21 +807,21 @@ class MultiPeakGMMActorHead(nn.Module):
             self.default_joint_counts = [j_lim] * 4
             max_j = 3
             def_kin = torch.tensor([
-                [ 0.188,  0.08, 0.0,  0.25, 0.25,  0.25, 0.25,  0.25, 0.25,  0.25, 0.25, 0.21, 0.21,  0.92,  0.39, 0.0, 0.0, 0.0, 0.0],
-                [ 0.188, -0.08, 0.0, -0.25, 0.25, -0.25, 0.25, -0.25, 0.25, -0.25, 0.25, 0.21, 0.21,  0.92, -0.39, 0.0, 0.0, 0.0, 0.0],
-                [-0.188,  0.08, 0.0,  0.75, 0.25,  0.75, 0.25,  0.75, 0.25,  0.75, 0.25, 0.21, 0.21, -0.92,  0.39, 0.0, 0.0, 0.0, 0.0],
-                [-0.188, -0.08, 0.0, -0.75, 0.25, -0.75, 0.25, -0.75, 0.25, -0.75, 0.25, 0.21, 0.21, -0.92, -0.39, 0.0, 0.0, 0.0, 0.0],
+                [ 0.188,  0.08, 0.0,  0.25, 0.25,  0.25, 0.25,  0.25, 0.25,  0.25, 0.25, 0.21, 0.21,  0.92,  0.39, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [ 0.188, -0.08, 0.0, -0.25, 0.25, -0.25, 0.25, -0.25, 0.25, -0.25, 0.25, 0.21, 0.21,  0.92, -0.39, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [-0.188,  0.08, 0.0,  0.75, 0.25,  0.75, 0.25,  0.75, 0.25,  0.75, 0.25, 0.21, 0.21, -0.92,  0.39, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [-0.188, -0.08, 0.0, -0.75, 0.25, -0.75, 0.25, -0.75, 0.25, -0.75, 0.25, 0.21, 0.21, -0.92, -0.39, 0.0, 0.0, 0.0, 0.0, 0.0],
             ], dtype=torch.float32)
         elif action_dim == 17:
             # Humanoid (waist: 3, r_leg: 4, l_leg: 4, r_arm: 3, l_arm: 3)
             self.default_joint_counts = [3, 4, 4, 3, 3]
             max_j = 4
             def_kin = torch.tensor([
-                [ 0.000,  0.000,  0.000,  0.00, 0.00,  0.00, 0.00,  0.00, 0.00,  0.00, 0.00, 0.20, 0.20,  1.00,  0.00, 0.0, 0.0, 0.0, 0.0],
-                [-0.010,  0.100, -0.465,  0.50, 0.50,  0.50, 0.50,  0.50, 0.50,  0.50, 0.50, 0.34, 0.30, -0.10,  0.99, 0.0, 0.0, 0.0, 0.0],
-                [-0.008, -0.100, -0.465, -0.50, 0.50, -0.50, 0.50, -0.50, 0.50, -0.50, 0.50, 0.34, 0.30, -0.08, -0.99, 0.0, 0.0, 0.0, 0.0],
-                [ 0.000,  0.170,  0.060,  0.50, 0.25,  0.50, 0.25,  0.50, 0.25,  0.50, 0.25, 0.24, 0.24,  0.00,  1.00, 0.0, 0.0, 0.0, 0.0],
-                [ 0.000, -0.170,  0.060, -0.50, 0.25, -0.50, 0.25, -0.50, 0.25, -0.50, 0.25, 0.24, 0.24,  0.00, -1.00, 0.0, 0.0, 0.0, 0.0],
+                [ 0.000,  0.000,  0.000,  0.00, 0.00,  0.00, 0.00,  0.00, 0.00,  0.00, 0.00, 0.20, 0.20,  1.00,  0.00, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [-0.010,  0.100, -0.465,  0.50, 0.50,  0.50, 0.50,  0.50, 0.50,  0.50, 0.50, 0.34, 0.30, -0.10,  0.99, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [-0.008, -0.100, -0.465, -0.50, 0.50, -0.50, 0.50, -0.50, 0.50, -0.50, 0.50, 0.34, 0.30, -0.08, -1.00, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [ 0.000,  0.170,  0.060,  0.50, 0.25,  0.50, 0.25,  0.50, 0.25,  0.50, 0.25, 0.24, 0.24,  0.00,  1.00, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [ 0.000, -0.170,  0.060, -0.50, 0.25, -0.50, 0.25, -0.50, 0.25, -0.50, 0.25, 0.24, 0.24,  0.00, -1.00, 0.0, 0.0, 0.0, 0.0, 0.0],
             ], dtype=torch.float32)
         else:
             j_per = max(1, action_dim // 4)
@@ -815,10 +829,10 @@ class MultiPeakGMMActorHead(nn.Module):
             self.default_joint_counts = [j_per, j_per, j_per, rem]
             max_j = max(j_per, rem)
             def_kin = torch.tensor([
-                [ 0.2, -0.2, 0.0, -0.25, 0.0, -0.25, 0.25, -0.25, 0.0, -0.25, 0.25, 0.2828, 0.5657,  0.7071, -0.7071, 0.0, 0.0, 0.0, 0.0],
-                [-0.2, -0.2, 0.0, -0.75, 0.0, -0.75, 0.25, -0.75, 0.0, -0.75, 0.25, 0.2828, 0.5657, -0.7071, -0.7071, 0.0, 0.0, 0.0, 0.0],
-                [-0.2,  0.2, 0.0,  0.75, 0.0,  0.75, 0.25,  0.75, 0.0,  0.75, 0.25, 0.2828, 0.5657, -0.7071,  0.7071, 0.0, 0.0, 0.0, 0.0],
-                [ 0.2,  0.2, 0.0,  0.25, 0.0,  0.25, 0.25,  0.25, 0.0,  0.25, 0.25, 0.2828, 0.5657,  0.7071,  0.7071, 0.0, 0.0, 0.0, 0.0],
+                [ 0.2, -0.2, 0.0, -0.25, 0.0, -0.25, 0.25, -0.25, 0.0, -0.25, 0.25, 0.2828, 0.5657,  0.7071, -0.7071, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [-0.2, -0.2, 0.0, -0.75, 0.0, -0.75, 0.25, -0.75, 0.0, -0.75, 0.25, 0.2828, 0.5657, -0.7071, -0.7071, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [-0.2,  0.2, 0.0,  0.75, 0.0,  0.75, 0.25,  0.75, 0.0,  0.75, 0.25, 0.2828, 0.5657, -0.7071,  0.7071, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [ 0.2,  0.2, 0.0,  0.25, 0.0,  0.25, 0.25,  0.25, 0.0,  0.25, 0.25, 0.2828, 0.5657,  0.7071,  0.7071, 0.0, 0.0, 0.0, 0.0, 0.0],
             ], dtype=torch.float32)
 
         self.register_buffer("default_limb_kinematics", def_kin)
@@ -934,6 +948,101 @@ class MultiPeakGMMActorHead(nn.Module):
             torque_std=torque_std,
             stop_logits=stop_logits,
         )
+
+    def evaluate_joint_command_log_probs(
+        self,
+        params: JointReadyDistributionParams,
+        angle_norm: torch.Tensor,
+        torque_pos: torch.Tensor,
+        action_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Evaluates per-limb Jacobian-corrected GMM log probability densities separately
+        for angle_norm in (-1, 1) and torque_pos in (0, 1) under `params`.
+
+        Returns:
+            (log_p_angle, log_p_torque) each of shape (B, n_limbs) or (n_limbs,) matching `params`.
+        """
+        single = params.angle_logits.dim() == 2
+        if single:
+            a_logits = params.angle_logits.unsqueeze(0)
+            a_mu = params.angle_mu.unsqueeze(0)
+            a_std = params.angle_std.unsqueeze(0)
+            t_logits = params.torque_logits.unsqueeze(0)
+            t_mu = params.torque_mu.unsqueeze(0)
+            t_std = params.torque_std.unsqueeze(0)
+        else:
+            a_logits = params.angle_logits
+            a_mu = params.angle_mu
+            a_std = params.angle_std
+            t_logits = params.torque_logits
+            t_mu = params.torque_mu
+            t_std = params.torque_std
+
+        bsz, n_limbs, _ = a_logits.shape
+        n_j = a_mu.shape[-1]
+        device = a_logits.device
+        dtype = a_logits.dtype
+
+        a_in = torch.as_tensor(angle_norm, dtype=dtype, device=device)
+        t_in = torch.as_tensor(torque_pos, dtype=dtype, device=device)
+        if a_in.dim() == 2:
+            a_in = a_in[:n_limbs, :n_j].unsqueeze(0).expand(bsz, -1, -1)
+        else:
+            a_in = a_in[:, :n_limbs, :n_j]
+        if t_in.dim() == 2:
+            t_in = t_in[:n_limbs, :n_j].unsqueeze(0).expand(bsz, -1, -1)
+        else:
+            t_in = t_in[:, :n_limbs, :n_j]
+
+        mask_j: Optional[torch.Tensor] = None
+        if action_mask is not None:
+            m_in = torch.as_tensor(action_mask, dtype=dtype, device=device)
+            if m_in.dim() == 1:
+                m_in = m_in.unsqueeze(0).expand(bsz, -1)
+            total_j = n_limbs * n_j
+            if m_in.shape[-1] < total_j:
+                m_pad = torch.zeros(bsz, total_j - m_in.shape[-1], device=device, dtype=dtype)
+                m_in = torch.cat([m_in, m_pad], dim=-1)
+            else:
+                m_in = m_in[:, :total_j]
+            mask_j = m_in.view(bsz, n_limbs, n_j)
+
+        # 1) Angle GMM log-density per limb
+        a_safe = torch.clamp(a_in, -1.0 + 1e-5, 1.0 - 1e-5)
+        u_a = torch.atanh(a_safe).unsqueeze(-2)  # (B, n_limbs, 1, n_j)
+        log_comp_a_j = -0.5 * (
+            ((u_a - a_mu) / a_std).pow(2)
+            + 2.0 * torch.log(a_std)
+            + math.log(2.0 * math.pi)
+        )
+        jac_a_j = torch.log(1.0 - a_safe.pow(2) + 1e-6)
+        if mask_j is not None:
+            log_comp_a_j = log_comp_a_j * mask_j.unsqueeze(-2)
+            jac_a_j = jac_a_j * mask_j
+        log_comp_a = log_comp_a_j.sum(dim=-1)  # (B, n_limbs, M_a)
+        log_mix_a = F.log_softmax(a_logits, dim=-1)
+        log_p_angle = torch.logsumexp(log_mix_a + log_comp_a, dim=-1) - jac_a_j.sum(dim=-1)
+
+        # 2) Positive-torque GMM log-density per limb: tau = 0.5 * (tanh(u_t) + 1)
+        t_safe = torch.clamp(t_in, 1e-5, 1.0 - 1e-5)
+        s_t = torch.clamp(2.0 * t_safe - 1.0, -1.0 + 1e-5, 1.0 - 1e-5)
+        u_t = torch.atanh(s_t).unsqueeze(-2)  # (B, n_limbs, 1, n_j)
+        log_comp_t_j = -0.5 * (
+            ((u_t - t_mu) / t_std).pow(2)
+            + 2.0 * torch.log(t_std)
+            + math.log(2.0 * math.pi)
+        )
+        jac_t_j = torch.log(2.0 * t_safe * (1.0 - t_safe) + 1e-6)
+        if mask_j is not None:
+            log_comp_t_j = log_comp_t_j * mask_j.unsqueeze(-2)
+            jac_t_j = jac_t_j * mask_j
+        log_comp_t = log_comp_t_j.sum(dim=-1)  # (B, n_limbs, M_t)
+        log_mix_t = F.log_softmax(t_logits, dim=-1)
+        log_p_torque = torch.logsumexp(log_mix_t + log_comp_t, dim=-1) - jac_t_j.sum(dim=-1)
+
+        if single:
+            return log_p_angle.squeeze(0), log_p_torque.squeeze(0)
+        return log_p_angle, log_p_torque
 
     def get_distribution_params(
         self,

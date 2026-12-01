@@ -678,7 +678,8 @@ def test_random_training_leg_count_sector_angles_and_spawn_yaw() -> None:
             mask = info["morphology_mask"]
             assert np.all(mask[: 2 * n_legs] == 1.0)
             assert np.all(mask[2 * n_legs :] == 0.0)
-            assert info["limb_kinematics"].shape == (n_legs, 19)
+            assert info["limb_kinematics"].shape == (n_legs, 20)
+            assert np.min(info["limb_kinematics"][:, 19]) == pytest.approx(0.0, abs=1e-6)
 
             # Verify each leg angle belongs to a distinct sector of width 2*pi / n_legs
             leg_angles = info["leg_angles"]
@@ -831,7 +832,9 @@ def test_current_geometry_19d_limb_kinematics() -> None:
         mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
 
         kin = wrapper.get_limb_kinematics()
-        assert kin.shape == (4, 19)
+        assert kin.shape == (4, 20)
+        # All 4 legs pointing straight vertical down at equal length -> all ankle tips at equal height -> all 0.0
+        assert np.allclose(kin[:, 19], 0.0, atol=1e-5)
 
         # Anchor positions (0..2): front (+x) > 0, back (-x) < 0; right (-y) > 0, left (+y) < 0
         assert kin[0, 0] > 0.20 and abs(kin[0, 1]) < 1e-5  # Leg 1: exact front
@@ -886,6 +889,37 @@ def test_current_geometry_19d_limb_kinematics() -> None:
         assert np.allclose(kin_cmd[:, 16], 15.0 / 90.0, atol=1e-4)
         assert np.allclose(kin_cmd[:, 17], 15.0 / 30.0, atol=1e-4)
         assert np.allclose(kin_cmd[:, 18], 15.0 / 20.0, atol=1e-4)
+
+        # Column 19: vertical (+z) distance above lowest limb ankle tip normalized by standard Ant 2nd ankle length (0.4 * sqrt(2))
+        wrapper.mj_data.qpos[3:7] = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        # Leg 1 horizontal (ankle = 0 rad -> tip_z = torso_z), Legs 2..4 straight down (ankle = pi/2 -> tip_z = torso_z - std_ankle_len)
+        wrapper.mj_data.qpos[7] = 0.0
+        wrapper.mj_data.qpos[8] = 0.0
+        for i in range(1, 4):
+            wrapper.mj_data.qpos[7 + 2 * i] = 0.0
+            wrapper.mj_data.qpos[7 + 2 * i + 1] = math.pi / 2.0
+        mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+        kin_tip = wrapper.get_limb_kinematics()
+        assert kin_tip[0, 19] == pytest.approx(1.0, abs=1e-4)
+        assert np.allclose(kin_tip[1:, 19], 0.0, atol=1e-5)
+
+        # Verify reference remains the FIXED standard Ant ankle length (0.4 * sqrt(2)) even when leg lengths are tweaked!
+        tweak_scaled = np.zeros(18, dtype=np.float64)
+        tweak_scaled[0] = 500.0  # s_front = 1.6 (front ankle length = 1.6 * std_ankle_len)
+        tweak_scaled[1] = 500.0  # s_back = 0.675 (back ankle length = 0.675 * std_ankle_len)
+        wrapper._rebuild_xml_model(tweak_scaled, num_legs=4)
+        wrapper.mj_data.qpos[:] = wrapper._init_qpos
+        # Put all 4 legs straight down (ankle = pi/2): front legs (1, 4) reach lower (-1.6 * std) than back legs (2, 3) (-0.675 * std)
+        for i in range(4):
+            wrapper.mj_data.qpos[7 + 2 * i] = 0.0
+            wrapper.mj_data.qpos[7 + 2 * i + 1] = math.pi / 2.0
+        mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+        kin_scaled = wrapper.get_limb_kinematics()
+        # Lowest tips (front legs 1 & 4) must be 0.0; back legs (2 & 3) sit (1.6 - 0.675) = 0.925 standard ankle lengths higher!
+        assert kin_scaled[0, 19] == pytest.approx(0.0, abs=1e-5)
+        assert kin_scaled[3, 19] == pytest.approx(0.0, abs=1e-5)
+        assert kin_scaled[1, 19] == pytest.approx(1.6 - 0.675, abs=1e-4)
+        assert kin_scaled[2, 19] == pytest.approx(1.6 - 0.675, abs=1e-4)
     finally:
         wrapper.close()
 

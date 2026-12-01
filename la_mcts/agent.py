@@ -530,6 +530,9 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
         self._limb_waiting_stop = np.zeros(n_l, dtype=bool)
         self._limb_steps_active = np.zeros(n_l, dtype=np.int32)
         self._last_resample_mask = np.ones(n_l, dtype=bool)
+        self._limb_prev_angle_log_prob = np.full(n_l, -np.inf, dtype=np.float32)
+        self._limb_prev_torque_log_prob = np.full(n_l, -np.inf, dtype=np.float32)
+        self._last_mcts_executed: bool = False
         ranges = np.zeros((n_l, 2, 2), dtype=np.float32)
         ranges[:, 0, 0] = math.radians(-30.0)
         ranges[:, 0, 1] = math.radians(30.0)
@@ -655,17 +658,60 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             cur_angles_rad = self._extract_current_joint_angles_rad(
                 obs_aligned, int(self._max_tracked_limbs)
             )
-            tol_rad = math.radians(float(getattr(self.cfg, "angle_tolerance_deg", 2.5)))
-            max_limb_steps = max(1, int(getattr(self.cfg, "max_limb_action_steps", 50)))
-            req_all_ankles = bool(getattr(self.cfg, "joint_ready_require_all_ankles", True))
+            if (
+                active_kin is not None
+                and np.ndim(active_kin) == 2
+                and active_kin.shape[1] >= 17
+                and active_n_limbs > 4
+            ):
+                for extra_l in range(4, active_n_limbs):
+                    r_min_e = self._joint_ranges_rad[extra_l, :, 0]
+                    r_max_e = self._joint_ranges_rad[extra_l, :, 1]
+                    mid_e = 0.5 * (r_min_e + r_max_e)
+                    cur_angles_rad[extra_l] = mid_e + active_kin[extra_l, 15:17] * (0.5 * math.pi)
 
+            tol_rad = math.radians(float(getattr(self.cfg, "angle_tolerance_deg", 5.0)))
+            raw_max_limb_steps = int(getattr(self.cfg, "max_limb_action_steps", 0))
+            req_all_ankles = bool(getattr(self.cfg, "joint_ready_require_all_ankles", True))
+            prob_drop_thresh = float(getattr(self.cfg, "action_prob_drop_threshold", 0.10))
+
+            # 1) Encode global latent state first so Network 2 can evaluate current kinematics every step
+            z_root = self.backbone(obs_t, context=ctx_t, history=hist_t).squeeze(0)
+            ema_decay = float(getattr(self.cfg, "latent_ema_decay", 0.4))
+            if len(self.episode_history_deque) == 0:
+                prev_cum_root = None
+            elif self._running_prev_cum is not None:
+                prev_cum_root = self._running_prev_cum
+            else:
+                prev_cum_t = self.backbone.compute_prev_cumulative(
+                    ctx_t, hist_t, alpha=ema_decay
+                )
+                prev_cum_root = prev_cum_t.squeeze(0) if prev_cum_t is not None else None
+            z_cum_root = combine_cumulative_rep(
+                z_root, prev_cum_root, alpha=ema_decay
+            )
+            self._running_prev_cum = z_cum_root.detach()
+
+            params_curr = None
+            need_mcts = True
             if self.actor_head.joint_ready_mode:
+                # Forward current limb kinematics through Network 2 every step
+                params_curr = self.actor_head.get_joint_ready_distribution_params(
+                    z_cum_root.unsqueeze(0), temperature=1.0, limb_kinematics=kin_t
+                )
+                active_n_limbs = min(
+                    active_n_limbs, int(params_curr.angle_mu.shape[1]), int(self._max_tracked_limbs)
+                )
+
                 if not self._joint_ready_initialized:
                     resample_mask = np.ones(int(self._max_tracked_limbs), dtype=bool)
                 else:
-                    # 1) Check arrival of moving hinges
+                    # 1a) Check arrival of moving hinges at target angle (within angle_tolerance_deg)
                     for l_idx in range(active_n_limbs):
-                        timed_out = int(self._limb_steps_active[l_idx]) >= max_limb_steps
+                        timed_out = (
+                            raw_max_limb_steps > 0
+                            and int(self._limb_steps_active[l_idx]) >= raw_max_limb_steps
+                        )
                         for j_idx in range(2):
                             if not self._hinge_ready[l_idx, j_idx]:
                                 cur_a = float(cur_angles_rad[l_idx, j_idx])
@@ -678,11 +724,49 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                                     # it stops immediately (torque=0) while the other ankle finishes.
                                     self._hinge_ready[l_idx, j_idx] = True
 
-                    # 2) Determine which joints (limbs) sample a new (angle, torque, stop) set
+                    # 1b) Check per-limb angle & torque probability drop under Network 2
+                    cur_angle_lp_t, cur_torque_lp_t = (
+                        self.actor_head.evaluate_joint_command_log_probs(
+                            params_curr,
+                            torch.as_tensor(
+                                self._limb_target_angle_norm[:active_n_limbs],
+                                dtype=torch.float32,
+                                device=self.device,
+                            ),
+                            torch.as_tensor(
+                                self._limb_torque_mag[:active_n_limbs],
+                                dtype=torch.float32,
+                                device=self.device,
+                            ),
+                            action_mask=mask_t,
+                        )
+                    )
+                    cur_angle_lp = cur_angle_lp_t.squeeze(0).detach().cpu().numpy()
+                    cur_torque_lp = cur_torque_lp_t.squeeze(0).detach().cpu().numpy()
+
+                    prob_dropped = np.zeros(active_n_limbs, dtype=bool)
+                    if prob_drop_thresh < 1.0:
+                        keep_ratio = max(1e-8, 1.0 - max(0.0, prob_drop_thresh))
+                        log_keep_ratio = math.log(keep_ratio)
+                        for l_idx in range(active_n_limbs):
+                            if (
+                                not self._limb_waiting_stop[l_idx]
+                                and np.isfinite(self._limb_prev_angle_log_prob[l_idx])
+                                and np.isfinite(self._limb_prev_torque_log_prob[l_idx])
+                            ):
+                                angle_drop = (
+                                    float(cur_angle_lp[l_idx])
+                                    < float(self._limb_prev_angle_log_prob[l_idx]) + log_keep_ratio
+                                )
+                                torque_drop = (
+                                    float(cur_torque_lp[l_idx])
+                                    < float(self._limb_prev_torque_log_prob[l_idx]) + log_keep_ratio
+                                )
+                                prob_dropped[l_idx] = bool(angle_drop or torque_drop)
+
+                    # 1c) Determine which limbs recalculate via MCTS
                     all_on_stop = bool(np.all(self._limb_waiting_stop[:active_n_limbs]))
                     if all_on_stop:
-                        # All joints and ankles were on stop -> no change signal can arrive from a
-                        # moving ankle, so recalculate all joints every step.
                         resample_mask = np.ones(int(self._max_tracked_limbs), dtype=bool)
                     else:
                         if req_all_ankles:
@@ -698,11 +782,12 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                         finished_active = (
                             ~self._limb_waiting_stop[:active_n_limbs]
                         ) & limb_done
+                        triggered = finished_active | prob_dropped
                         resample_mask = np.zeros(int(self._max_tracked_limbs), dtype=bool)
-                        if bool(np.any(finished_active)):
-                            # Resample the finished joint(s) AND any waiting STOP joint(s) together
+                        if bool(np.any(triggered)):
+                            # Resample triggered joint(s) AND any waiting STOP joint(s) together
                             resample_mask[:active_n_limbs] = (
-                                finished_active | self._limb_waiting_stop[:active_n_limbs]
+                                triggered | self._limb_waiting_stop[:active_n_limbs]
                             )
                         elif bool(
                             np.all(
@@ -713,171 +798,195 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                             resample_mask[:active_n_limbs] = True
 
                 self._last_resample_mask = resample_mask.copy()
-                self.actor_head.set_active_joint_ready_context(
-                    current_angles_rad=torch.as_tensor(
-                        cur_angles_rad, dtype=torch.float32, device=self.device
-                    ),
-                    joint_ranges_rad=torch.as_tensor(
-                        self._joint_ranges_rad, dtype=torch.float32, device=self.device
-                    ),
-                    limb_resample_mask=torch.as_tensor(
-                        resample_mask, dtype=torch.bool, device=self.device
-                    ),
-                    ongoing_angle_norm=torch.as_tensor(
-                        self._limb_target_angle_norm, dtype=torch.float32, device=self.device
-                    ),
-                    ongoing_torque_pos=torch.as_tensor(
-                        self._limb_torque_mag, dtype=torch.float32, device=self.device
-                    ),
-                    ongoing_stop_flags=torch.as_tensor(
-                        self._limb_stop_flag.astype(np.float32),
-                        dtype=torch.float32,
-                        device=self.device,
-                    ),
-                    hinge_ready_mask=torch.as_tensor(
-                        self._hinge_ready.astype(np.float32),
-                        dtype=torch.float32,
-                        device=self.device,
-                    ),
-                )
+                need_mcts = bool(np.any(resample_mask[:active_n_limbs]))
 
-            z_root = self.backbone(obs_t, context=ctx_t, history=hist_t).squeeze(0)
-            ema_decay = float(getattr(self.cfg, "latent_ema_decay", 0.4))
-            if len(self.episode_history_deque) == 0:
-                prev_cum_root = None
-            elif self._running_prev_cum is not None:
-                prev_cum_root = self._running_prev_cum
-            else:
-                prev_cum_t = self.backbone.compute_prev_cumulative(
-                    ctx_t, hist_t, alpha=ema_decay
-                )
-                prev_cum_root = prev_cum_t.squeeze(0) if prev_cum_t is not None else None
-            self._running_prev_cum = combine_cumulative_rep(
-                z_root, prev_cum_root, alpha=ema_decay
-            ).detach()
-            n_sim = self.cfg.n_sim_eval if deterministic else self.cfg.n_sim
-            if deterministic:
-                tau_act = self.cfg.tau_act_eval
-                root_tau_beta = None
-                root_exp_frac = None
-                z_actor_root = None
-                commit_peak_in = None
-                commit_prob_in = 0.0
-                q_adv_weight = 4.0
-                eff_hold_steps = 1
-                starting_new_window = False
-            else:
-                eff_hold_steps = self.get_current_mode_hold_steps()
-                eff_commit_prob = self.get_current_mode_commitment_prob()
-                starting_new_window = (
-                    self._mode_hold_remaining <= 0 or self._committed_peak is None
-                )
-                if starting_new_window:
-                    self._refresh_latent_noise(rho=0.5)
+            if need_mcts:
+                if self.actor_head.joint_ready_mode:
+                    self.actor_head.set_active_joint_ready_context(
+                        current_angles_rad=torch.as_tensor(
+                            cur_angles_rad, dtype=torch.float32, device=self.device
+                        ),
+                        joint_ranges_rad=torch.as_tensor(
+                            self._joint_ranges_rad, dtype=torch.float32, device=self.device
+                        ),
+                        limb_resample_mask=torch.as_tensor(
+                            self._last_resample_mask, dtype=torch.bool, device=self.device
+                        ),
+                        ongoing_angle_norm=torch.as_tensor(
+                            self._limb_target_angle_norm, dtype=torch.float32, device=self.device
+                        ),
+                        ongoing_torque_pos=torch.as_tensor(
+                            self._limb_torque_mag, dtype=torch.float32, device=self.device
+                        ),
+                        ongoing_stop_flags=torch.as_tensor(
+                            self._limb_stop_flag.astype(np.float32),
+                            dtype=torch.float32,
+                            device=self.device,
+                        ),
+                        hinge_ready_mask=torch.as_tensor(
+                            self._hinge_ready.astype(np.float32),
+                            dtype=torch.float32,
+                            device=self.device,
+                        ),
+                    )
+
+                n_sim = self.cfg.n_sim_eval if deterministic else self.cfg.n_sim
+                if deterministic:
+                    tau_act = self.cfg.tau_act_eval
+                    root_tau_beta = None
+                    root_exp_frac = None
+                    z_actor_root = None
                     commit_peak_in = None
                     commit_prob_in = 0.0
+                    q_adv_weight = 4.0
+                    eff_hold_steps = 1
+                    starting_new_window = False
                 else:
-                    commit_peak_in = self._committed_peak
-                    commit_prob_in = eff_commit_prob
-                z_actor_root = self._get_actor_latent_root(
-                    z_root, prev_cum_root, ema_decay=ema_decay
-                )
+                    eff_hold_steps = self.get_current_mode_hold_steps()
+                    eff_commit_prob = self.get_current_mode_commitment_prob()
+                    starting_new_window = (
+                        self._mode_hold_remaining <= 0 or self._committed_peak is None
+                    )
+                    if starting_new_window:
+                        self._refresh_latent_noise(rho=0.5)
+                        commit_peak_in = None
+                        commit_prob_in = 0.0
+                    else:
+                        commit_peak_in = self._committed_peak
+                        commit_prob_in = eff_commit_prob
+                    z_actor_root = self._get_actor_latent_root(
+                        z_root, prev_cum_root, ema_decay=ema_decay
+                    )
 
-                std_target = self.get_current_std_target()
-                base_tau_act = self.get_current_tau_act_train()
-                base_root_exp = self.get_current_root_exploration_fraction()
-                explore_scale = 1.0
-                if self.cfg.adaptive_exploration:
-                    cur_std = float(
-                        self._diagnostics.get("policy_std", std_target)
-                    )
-                    boost_cap = 1.0 + (float(self.cfg.exploration_boost_max) - 1.0) * (
-                        1.0 - 0.5 * self.exploration_progress
-                    )
-                    explore_scale = float(
-                        np.clip(
-                            std_target / max(cur_std, 1e-3),
-                            1.0,
-                            max(1.0, boost_cap),
+                    std_target = self.get_current_std_target()
+                    base_tau_act = self.get_current_tau_act_train()
+                    base_root_exp = self.get_current_root_exploration_fraction()
+                    explore_scale = 1.0
+                    if self.cfg.adaptive_exploration:
+                        cur_std = float(
+                            self._diagnostics.get("policy_std", std_target)
                         )
+                        boost_cap = 1.0 + (float(self.cfg.exploration_boost_max) - 1.0) * (
+                            1.0 - 0.5 * self.exploration_progress
+                        )
+                        explore_scale = float(
+                            np.clip(
+                                std_target / max(cur_std, 1e-3),
+                                1.0,
+                                max(1.0, boost_cap),
+                            )
+                        )
+                    self._diagnostics["exploration_scale"] = explore_scale
+                    self._diagnostics["effective_std_target"] = std_target
+                    self._diagnostics["effective_latent_noise_std"] = (
+                        self.get_current_latent_noise_std()
                     )
-                self._diagnostics["exploration_scale"] = explore_scale
-                self._diagnostics["effective_std_target"] = std_target
-                self._diagnostics["effective_latent_noise_std"] = (
-                    self.get_current_latent_noise_std()
-                )
-                self._diagnostics["critic_warmup_scale"] = self.get_critic_warmup_scale()
-                tau_act = base_tau_act * explore_scale
-                self._diagnostics["effective_tau_act"] = tau_act
-                root_tau_beta = self.cfg.root_tau_beta * explore_scale
-                root_exp_frac = min(0.65, base_root_exp * explore_scale)
-                q_adv_weight = self.get_current_q_advantage_weight()
+                    self._diagnostics["critic_warmup_scale"] = self.get_critic_warmup_scale()
+                    tau_act = base_tau_act * explore_scale
+                    self._diagnostics["effective_tau_act"] = tau_act
+                    root_tau_beta = self.cfg.root_tau_beta * explore_scale
+                    root_exp_frac = min(0.65, base_root_exp * explore_scale)
+                    q_adv_weight = self.get_current_q_advantage_weight()
 
-            chosen_action, policy_weights, root_samples, root_value, root_node = (
-                self.mcts.search(
-                    z_root,
-                    deterministic=deterministic,
-                    tau_act=tau_act,
-                    n_sim=n_sim,
-                    action_mask=mask_t,
-                    limb_kinematics=kin_t,
-                    root_tau_beta=root_tau_beta,
-                    root_exploration_fraction=root_exp_frac,
-                    prev_cum_state=prev_cum_root,
-                    z_actor_root=z_actor_root,
-                    committed_peak=commit_peak_in,
-                    mode_commitment_prob=commit_prob_in,
-                    q_advantage_weight=q_adv_weight,
+                chosen_action, policy_weights, root_samples, root_value, root_node = (
+                    self.mcts.search(
+                        z_root,
+                        deterministic=deterministic,
+                        tau_act=tau_act,
+                        n_sim=n_sim,
+                        action_mask=mask_t,
+                        limb_kinematics=kin_t,
+                        root_tau_beta=root_tau_beta,
+                        root_exploration_fraction=root_exp_frac,
+                        prev_cum_state=prev_cum_root,
+                        z_actor_root=z_actor_root,
+                        committed_peak=commit_peak_in,
+                        mode_commitment_prob=commit_prob_in,
+                        q_advantage_weight=q_adv_weight,
+                    )
                 )
-            )
-            if not deterministic:
-                chosen_peak = getattr(root_node, "chosen_peak", None)
-                if eff_hold_steps <= 1:
-                    self._committed_peak = chosen_peak
-                    self._mode_hold_remaining = 0
-                elif starting_new_window:
-                    self._committed_peak = chosen_peak
-                    self._mode_hold_remaining = eff_hold_steps - 1
-                else:
-                    if chosen_peak is not None:
+                self._last_mcts_executed = True
+                if not deterministic:
+                    chosen_peak = getattr(root_node, "chosen_peak", None)
+                    if eff_hold_steps <= 1:
                         self._committed_peak = chosen_peak
+                        self._mode_hold_remaining = 0
+                    elif starting_new_window:
+                        self._committed_peak = chosen_peak
+                        self._mode_hold_remaining = eff_hold_steps - 1
+                    else:
+                        if chosen_peak is not None:
+                            self._committed_peak = chosen_peak
+                        self._mode_hold_remaining = max(0, self._mode_hold_remaining - 1)
+            else:
+                # Ongoing limb actions remain plausible under Network 2 and have not reached target angles:
+                # continue executing the ongoing actions without running an MCTS rollout.
+                root_node = None
+                self._last_mcts_executed = False
+                if not deterministic:
                     self._mode_hold_remaining = max(0, self._mode_hold_remaining - 1)
+                root_value = float(self.critic_head(z_cum_root.unsqueeze(0)).squeeze().item())
+                chosen_action = np.zeros_like(self.current_action_mask, dtype=np.float32)
 
             if self.actor_head.joint_ready_mode:
-                chosen_cmd = getattr(root_node, "chosen_joint_command", None)
-                if chosen_cmd is not None and bool(np.any(self._last_resample_mask[:active_n_limbs])):
-                    c_angle, c_torque, c_stop = chosen_cmd
-                    n_cmd_limbs = min(active_n_limbs, c_angle.shape[0])
-                    for l_idx in range(n_cmd_limbs):
-                        if self._last_resample_mask[l_idx]:
-                            self._limb_target_angle_norm[l_idx] = c_angle[l_idx, :2]
-                            r_min = self._joint_ranges_rad[l_idx, :, 0]
-                            r_max = self._joint_ranges_rad[l_idx, :, 1]
-                            mid_rad = 0.5 * (r_min + r_max)
-                            self._limb_target_angle_rad[l_idx] = np.clip(
-                                mid_rad + c_angle[l_idx, :2] * (0.5 * math.pi),
-                                r_min,
-                                r_max,
-                            )
-                            self._limb_start_angle_rad[l_idx] = cur_angles_rad[l_idx].copy()
-                            self._limb_torque_mag[l_idx] = np.clip(c_torque[l_idx, :2], 0.0, 1.0)
-                            self._limb_stop_flag[l_idx] = c_stop[l_idx, :2] >= 0.5
-                            self._limb_steps_active[l_idx] = 0
-                            for j_idx in range(2):
-                                at_targ = (
-                                    abs(
-                                        float(cur_angles_rad[l_idx, j_idx])
-                                        - float(self._limb_target_angle_rad[l_idx, j_idx])
+                if need_mcts and root_node is not None:
+                    chosen_cmd = getattr(root_node, "chosen_joint_command", None)
+                    if chosen_cmd is not None and bool(np.any(self._last_resample_mask[:active_n_limbs])):
+                        c_angle, c_torque, c_stop = chosen_cmd
+                        n_cmd_limbs = min(active_n_limbs, c_angle.shape[0])
+                        for l_idx in range(n_cmd_limbs):
+                            if self._last_resample_mask[l_idx]:
+                                self._limb_target_angle_norm[l_idx] = c_angle[l_idx, :2]
+                                r_min = self._joint_ranges_rad[l_idx, :, 0]
+                                r_max = self._joint_ranges_rad[l_idx, :, 1]
+                                mid_rad = 0.5 * (r_min + r_max)
+                                self._limb_target_angle_rad[l_idx] = np.clip(
+                                    mid_rad + c_angle[l_idx, :2] * (0.5 * math.pi),
+                                    r_min,
+                                    r_max,
+                                )
+                                self._limb_start_angle_rad[l_idx] = cur_angles_rad[l_idx].copy()
+                                self._limb_torque_mag[l_idx] = np.clip(c_torque[l_idx, :2], 0.0, 1.0)
+                                self._limb_stop_flag[l_idx] = c_stop[l_idx, :2] >= 0.5
+                                self._limb_steps_active[l_idx] = 0
+                                for j_idx in range(2):
+                                    at_targ = (
+                                        abs(
+                                            float(cur_angles_rad[l_idx, j_idx])
+                                            - float(self._limb_target_angle_rad[l_idx, j_idx])
+                                        )
+                                        <= tol_rad
                                     )
-                                    <= tol_rad
+                                    self._hinge_ready[l_idx, j_idx] = bool(
+                                        self._limb_stop_flag[l_idx, j_idx] or at_targ
+                                    )
+                                self._limb_waiting_stop[l_idx] = bool(
+                                    self._hinge_ready[l_idx, 0] and self._hinge_ready[l_idx, 1]
                                 )
-                                self._hinge_ready[l_idx, j_idx] = bool(
-                                    self._limb_stop_flag[l_idx, j_idx] or at_targ
+                        if params_curr is not None:
+                            sel_angle_lp_t, sel_torque_lp_t = (
+                                self.actor_head.evaluate_joint_command_log_probs(
+                                    params_curr,
+                                    torch.as_tensor(
+                                        self._limb_target_angle_norm[:active_n_limbs],
+                                        dtype=torch.float32,
+                                        device=self.device,
+                                    ),
+                                    torch.as_tensor(
+                                        self._limb_torque_mag[:active_n_limbs],
+                                        dtype=torch.float32,
+                                        device=self.device,
+                                    ),
+                                    action_mask=mask_t,
                                 )
-                            self._limb_waiting_stop[l_idx] = bool(
-                                self._hinge_ready[l_idx, 0] and self._hinge_ready[l_idx, 1]
                             )
-                    self._joint_ready_initialized = True
+                            sel_angle_lp = sel_angle_lp_t.squeeze(0).detach().cpu().numpy()
+                            sel_torque_lp = sel_torque_lp_t.squeeze(0).detach().cpu().numpy()
+                            for l_idx in range(n_cmd_limbs):
+                                if self._last_resample_mask[l_idx]:
+                                    self._limb_prev_angle_log_prob[l_idx] = float(sel_angle_lp[l_idx])
+                                    self._limb_prev_torque_log_prob[l_idx] = float(sel_torque_lp[l_idx])
+                        self._joint_ready_initialized = True
 
                 # Compute exact per-hinge motor torques from active (angle, positive_torque, stop, ready)
                 motor_out = np.zeros((int(self._max_tracked_limbs), 2), dtype=np.float32)
@@ -905,6 +1014,29 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                     flat_motor = flat_motor[: chosen_action.shape[0]]
                 chosen_action = flat_motor
                 self.actor_head.set_active_joint_ready_context()
+
+                if not need_mcts:
+                    cand_rows = (
+                        int(self.actor_head.num_torque_peaks)
+                        if (deterministic and self.actor_head.use_morphological_limbs)
+                        else int(self.cfg.k_act)
+                    )
+                    masked_cont = (chosen_action * self.current_action_mask).astype(np.float32)
+                    if masked_cont.shape[0] < self.cfg.max_action_dim:
+                        masked_cont = np.pad(
+                            masked_cont, (0, self.cfg.max_action_dim - masked_cont.shape[0])
+                        )
+                    else:
+                        masked_cont = masked_cont[: self.cfg.max_action_dim]
+                    root_samples = np.tile(masked_cont, (cand_rows, 1))
+                    policy_weights = np.full(
+                        cand_rows, 1.0 / float(max(1, cand_rows)), dtype=np.float32
+                    )
+
+            prev_rate = float(self._diagnostics.get("mcts_recalc_rate", 1.0))
+            self._diagnostics["mcts_recalc_rate"] = 0.98 * prev_rate + 0.02 * (
+                1.0 if self._last_mcts_executed else 0.0
+            )
 
         self._last_mcts_info = (root_samples, policy_weights, root_value)
         if len(self.current_trajectory) == 0:
@@ -1383,7 +1515,35 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             mod.eval()
             mod.requires_grad_(False)
         if "optimizer" in state:
-            self.optimizer.load_state_dict(state["optimizer"])
+            opt_sd = copy.deepcopy(state["optimizer"])
+            param_list = [p for group in self.optimizer.param_groups for p in group["params"]]
+            saved_keys = [
+                k for group in opt_sd.get("param_groups", []) for k in group.get("params", [])
+            ]
+            if len(param_list) == len(saved_keys) and "state" in opt_sd:
+                for p, k in zip(param_list, saved_keys):
+                    if k in opt_sd["state"]:
+                        st = opt_sd["state"][k]
+                        for buf_name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                            if (
+                                buf_name in st
+                                and torch.is_tensor(st[buf_name])
+                                and st[buf_name].shape != p.shape
+                            ):
+                                if (
+                                    st[buf_name].dim() == 2
+                                    and p.dim() == 2
+                                    and st[buf_name].shape[0] == p.shape[0]
+                                    and st[buf_name].shape[1] < p.shape[1]
+                                ):
+                                    pad_c = p.shape[1] - st[buf_name].shape[1]
+                                    st[buf_name] = torch.nn.functional.pad(
+                                        st[buf_name], (0, pad_c)
+                                    )
+                                else:
+                                    opt_sd["state"].pop(k, None)
+                                    break
+            self.optimizer.load_state_dict(opt_sd)
         if "diagnostics" in state:
             self._diagnostics.update(state["diagnostics"])
         if "total_transitions_observed" in state:

@@ -596,6 +596,14 @@ class PerceptionDistortionFilter:
                 distorted[:, 11:13] = np.maximum(
                     0.02, kin[:, 11:13] + self._limb_pos_bias[:, :2] * 0.5 + len_noise
                 )
+            if kin.shape[1] >= 20:
+                tip_z_noise = (
+                    self._rng.normal(0.0, self._step_limb_pos_noise_std, size=(n_limbs,)).astype(np.float32)
+                    if self._step_limb_pos_noise_std > 1e-6
+                    else np.zeros((n_limbs,), dtype=np.float32)
+                )
+                raw_tip_h = kin[:, 19] + (self._limb_pos_bias[:, 2] + tip_z_noise) / float(0.4 * math.sqrt(2.0))
+                distorted[:, 19] = np.maximum(0.0, raw_tip_h - float(np.min(raw_tip_h)))
 
         # 2. Distort Limb Pointing / Angular Features via w[13]
         if self._limb_rot_bias_std > 1e-6 or self._step_limb_rot_noise_std > 1e-6:

@@ -17,14 +17,14 @@ from la_mcts.sampled_mcts import SampledContinuousMCTS
 
 
 def test_harmonic_kinematic_embedding():
-    """Verifies that encode_kinematics maps 19D (or legacy 5D/8D/11D) to 35D with harmonic continuity."""
+    """Verifies that encode_kinematics maps 20D (or legacy 5D/8D/11D/19D) to 36D with harmonic continuity."""
     kin = torch.tensor([
-        [0.2, -0.2, 0.0, -1.0, 0.0, -1.0, 0.5, -1.0, 0.0, -1.0, 0.5, 0.28, 0.56, 1.0, 0.0, 0.1, 0.2, 0.3, 0.4],
-        [0.2, -0.2, 0.0,  1.0, 0.0,  1.0, 0.5,  1.0, 0.0,  1.0, 0.5, 0.28, 0.56, 1.0, 0.0, 0.1, 0.2, 0.3, 0.4],
+        [0.2, -0.2, 0.0, -1.0, 0.0, -1.0, 0.5, -1.0, 0.0, -1.0, 0.5, 0.28, 0.56, 1.0, 0.0, 0.1, 0.2, 0.3, 0.4, 0.0],
+        [0.2, -0.2, 0.0,  1.0, 0.0,  1.0, 0.5,  1.0, 0.0,  1.0, 0.5, 0.28, 0.56, 1.0, 0.0, 0.1, 0.2, 0.3, 0.4, 1.0],
     ], dtype=torch.float32)
 
     emb = MorphologicalLimbHead.encode_kinematics(kin)
-    assert emb.shape == (2, 35)
+    assert emb.shape == (2, 36)
 
     # Periodic continuity across -pi (-1.0) / +pi (+1.0) boundary for all yaw angles
     assert torch.allclose(emb[0, 4], emb[1, 4], atol=1e-5)   # cos(pi * limb_torso_yaw)
@@ -35,16 +35,18 @@ def test_harmonic_kinematic_embedding():
     assert torch.allclose(emb[0, 17], emb[1, 17], atol=1e-5) # sin(pi * limb_world_yaw)
     assert torch.allclose(emb[0, 22], emb[1, 22], atol=1e-5) # cos(pi * ankle_world_yaw)
     assert torch.allclose(emb[0, 23], emb[1, 23], atol=1e-5) # sin(pi * ankle_world_yaw)
-    # Tail 8D features (lengths, world pos, cmd angles, range angles) preserved at indices 27..35
-    assert torch.allclose(emb[0, 27:], kin[0, 11:19], atol=1e-6)
+    # Tail 9D features (lengths, world pos, cmd angles, range angles, tip_height_norm) preserved at indices 27..36
+    assert torch.allclose(emb[:, 27:], kin[:, 11:20], atol=1e-6)
 
-    # Legacy 5D, 8D, and 11D input backward compatibility
+    # Legacy 5D, 8D, 11D, and 19D input backward compatibility
     emb_legacy_5 = MorphologicalLimbHead.encode_kinematics(kin[:, :5])
-    assert emb_legacy_5.shape == (2, 35)
+    assert emb_legacy_5.shape == (2, 36)
     emb_legacy_8 = MorphologicalLimbHead.encode_kinematics(kin[:, :8])
-    assert emb_legacy_8.shape == (2, 35)
+    assert emb_legacy_8.shape == (2, 36)
     emb_legacy_11 = MorphologicalLimbHead.encode_kinematics(kin[:, :11])
-    assert emb_legacy_11.shape == (2, 35)
+    assert emb_legacy_11.shape == (2, 36)
+    emb_legacy_19 = MorphologicalLimbHead.encode_kinematics(kin[:, :19])
+    assert emb_legacy_19.shape == (2, 36)
 
 
 def test_torso_leg_xyz_angle_diff_in_transformer_embedding():
@@ -216,41 +218,45 @@ def test_actor_head_all_environments_shape():
 
 
 def test_env_wrappers_provide_limb_kinematics():
-    """Verifies that Ant, Dog, and Humanoid wrappers provide 19D limb_kinematics in reset() and step()."""
+    """Verifies that Ant, Dog, and Humanoid wrappers provide 20D limb_kinematics in reset() and step()."""
     # Ant
     ant_env = MorphologicalAntBRLWrapper()
     obs_ant, info_ant = ant_env.reset()
     assert "limb_kinematics" in info_ant
     kin_ant = info_ant["limb_kinematics"]
-    assert kin_ant.shape == (4, 19)
+    assert kin_ant.shape == (4, 20)
     assert np.all(np.abs(kin_ant[:, 3:11]) <= 1.0 + 1e-6)
     assert np.all(kin_ant[:, 11:13] > 0.0)
     assert np.all(np.abs(kin_ant[:, 13:19]) <= 1.0 + 1e-6)
+    assert np.min(kin_ant[:, 19]) == pytest.approx(0.0, abs=1e-6)
     _, _, _, _, step_info_ant = ant_env.step(np.zeros(8, dtype=np.float32))
     assert "limb_kinematics" in step_info_ant
-    assert step_info_ant["limb_kinematics"].shape == (4, 19)
+    assert step_info_ant["limb_kinematics"].shape == (4, 20)
+    assert np.min(step_info_ant["limb_kinematics"][:, 19]) == pytest.approx(0.0, abs=1e-6)
 
     # Dog
     dog_env = MorphologicalDogBRLWrapper()
     obs_dog, info_dog = dog_env.reset()
     assert "limb_kinematics" in info_dog
     kin_dog = info_dog["limb_kinematics"]
-    assert kin_dog.shape == (4, 19)
+    assert kin_dog.shape == (4, 20)
     assert np.all(np.abs(kin_dog[:, 3:11]) <= 1.0 + 1e-6)
+    assert np.min(kin_dog[:, 19]) == pytest.approx(0.0, abs=1e-6)
     _, _, _, _, step_info_dog = dog_env.step(np.zeros(12, dtype=np.float32))
     assert "limb_kinematics" in step_info_dog
-    assert step_info_dog["limb_kinematics"].shape == (4, 19)
+    assert step_info_dog["limb_kinematics"].shape == (4, 20)
 
     # Humanoid
     hum_env = MorphologicalHumanoidBRLWrapper()
     obs_hum, info_hum = hum_env.reset()
     assert "limb_kinematics" in info_hum
     kin_hum = info_hum["limb_kinematics"]
-    assert kin_hum.shape == (5, 19)
+    assert kin_hum.shape == (5, 20)
     assert np.all(np.abs(kin_hum[:, 3:11]) <= 1.0 + 1e-6)
+    assert np.min(kin_hum[:, 19]) == pytest.approx(0.0, abs=1e-6)
     _, _, _, _, step_info_hum = hum_env.step(np.zeros(17, dtype=np.float32))
     assert "limb_kinematics" in step_info_hum
-    assert step_info_hum["limb_kinematics"].shape == (5, 19)
+    assert step_info_hum["limb_kinematics"].shape == (5, 20)
 
 
 def test_agent_get_limb_movement():
@@ -576,6 +582,8 @@ def test_per_limb_multi_step_execution_and_all_stop_recalculation():
 
     sys_cfg = load_config("config/default_config.yaml")
     assert sys_cfg.la_mcts.joint_ready_mode is True
+    assert sys_cfg.la_mcts.max_limb_action_steps == 0
+    assert sys_cfg.la_mcts.action_prob_drop_threshold == pytest.approx(0.10)
     assert sys_cfg.ant_morph.random_leg_count is False
     assert sys_cfg.ant_morph.random_leg_angles is False
     assert isinstance(sys_cfg.ant_morph.random_spawn_yaw, bool)
@@ -588,7 +596,8 @@ def test_per_limb_multi_step_execution_and_all_stop_recalculation():
         joint_ready_mode=True,
         joint_ready_require_all_ankles=True,
         angle_tolerance_deg=2.0,
-        max_limb_action_steps=50,
+        max_limb_action_steps=0,
+        action_prob_drop_threshold=1.0,  # isolate pure angle-arrival & STOP wakeup logic here
     )
     agent = LatentActionMCTSAgent(config=cfg, device="cpu")
     agent.set_episode_context(tweak_vector=np.zeros(18))
@@ -652,5 +661,132 @@ def test_per_limb_multi_step_execution_and_all_stop_recalculation():
     agent._limb_waiting_stop[:] = True
     _ = agent.select_action(obs2, deterministic=False)
     assert np.all(agent._last_resample_mask[:4])
+
+
+def test_dynamic_prob_drop_recalculation_and_mcts_skip(monkeypatch):
+    """Verifies per-step Network-2 angle/torque probability-drop recalculation, MCTS rollout skipping,
+    removal of the 12-step fixed timeout, and configurable action_prob_drop_threshold.
+    """
+    cfg = LAMCTSConfig(
+        obs_dim=27,
+        max_action_dim=8,
+        n_sim=4,
+        k_act=4,
+        joint_ready_mode=True,
+        joint_ready_require_all_ankles=False,
+        angle_tolerance_deg=5.0,
+        max_limb_action_steps=0,
+        action_prob_drop_threshold=0.10,
+    )
+    agent = LatentActionMCTSAgent(config=cfg, device="cpu")
+    agent.set_episode_context(tweak_vector=np.zeros(18))
+
+    mcts_calls = {"count": 0}
+    orig_search = agent.mcts.search
+
+    def counted_search(*args, **kwargs):
+        mcts_calls["count"] += 1
+        return orig_search(*args, **kwargs)
+
+    monkeypatch.setattr(agent.mcts, "search", counted_search)
+
+    obs = np.zeros(27, dtype=np.float32)
+    for l_idx in range(4):
+        obs[5 + 2 * l_idx] = 0.0
+        obs[5 + 2 * l_idx + 1] = math.radians(50.0)
+    kin = np.zeros((4, 20), dtype=np.float32)
+
+    # Initial step runs MCTS once to choose initial commands
+    _ = agent.select_action(obs, deterministic=False, limb_kinematics=kin)
+    assert mcts_calls["count"] == 1
+    assert agent._last_mcts_executed is True
+
+    # Force all 4 limbs into an active ongoing movement toward (+25 deg hip, +70 deg ankle)
+    agent._limb_target_angle_norm[:4, 0] = 25.0 / 90.0
+    agent._limb_target_angle_norm[:4, 1] = 20.0 / 90.0
+    agent._limb_target_angle_rad[:4, 0] = math.radians(25.0)
+    agent._limb_target_angle_rad[:4, 1] = math.radians(70.0)
+    agent._limb_start_angle_rad[:4, 0] = 0.0
+    agent._limb_start_angle_rad[:4, 1] = math.radians(50.0)
+    agent._limb_torque_mag[:4, :] = 0.65
+    agent._limb_stop_flag[:4, :] = False
+    agent._hinge_ready[:4, :] = False
+    agent._limb_waiting_stop[:4] = False
+
+    # Case 1: Current probability is 0.20, previous selected probability was 0.15 (0.20 >= 0.90 * 0.15 = 0.135)
+    # -> Must NOT recalculate, must NOT run MCTS rollout, and must continue past 12 steps (e.g., 16 steps)!
+    agent._limb_prev_angle_log_prob[:4] = math.log(0.15)
+    agent._limb_prev_torque_log_prob[:4] = math.log(0.15)
+
+    fixed_angle_lp = torch.full((1, 4), math.log(0.20), dtype=torch.float32)
+    fixed_torque_lp = torch.full((1, 4), math.log(0.20), dtype=torch.float32)
+    monkeypatch.setattr(
+        agent.actor_head,
+        "evaluate_joint_command_log_probs",
+        lambda params, angle_norm, torque_pos, action_mask=None: (
+            fixed_angle_lp.clone(),
+            fixed_torque_lp.clone(),
+        ),
+    )
+
+    mcts_calls["count"] = 0
+    for step_i in range(16):
+        act = agent.select_action(obs, deterministic=False, limb_kinematics=kin)
+        agent.observe_transition(obs, act, 1.0, obs, False, False, {"limb_kinematics": kin})
+        assert mcts_calls["count"] == 0, f"MCTS should be skipped on step {step_i}"
+        assert agent._last_mcts_executed is False
+        assert not np.any(agent._last_resample_mask[:4])
+        assert np.allclose(act[:8], 0.65, atol=1e-6)
+    assert np.all(agent._limb_steps_active[:4] >= 16)
+
+    # Case 2: Angle probability drops from 0.30 -> 0.20 (< 0.90 * 0.30 = 0.27) on Limb 0 only
+    # -> Must trigger MCTS rollout and recalculate Limb 0 (while keeping Limbs 1..3)!
+    agent._limb_prev_angle_log_prob[:4] = math.log(0.15)
+    agent._limb_prev_torque_log_prob[:4] = math.log(0.15)
+    agent._limb_prev_angle_log_prob[0] = math.log(0.30)  # 0.20 < 0.27 triggers!
+
+    _ = agent.select_action(obs, deterministic=False, limb_kinematics=kin)
+    assert mcts_calls["count"] == 1
+    assert agent._last_mcts_executed is True
+    assert bool(agent._last_resample_mask[0]) is True
+    assert not np.any(agent._last_resample_mask[1:4])
+
+    # Reset Limb 0 to moving again and verify TORQUE probability drop (0.30 -> 0.20) ALSO triggers MCTS!
+    agent._limb_target_angle_rad[0, 0] = math.radians(25.0)
+    agent._limb_target_angle_rad[0, 1] = math.radians(70.0)
+    agent._limb_stop_flag[0, :] = False
+    agent._hinge_ready[0, :] = False
+    agent._limb_waiting_stop[0] = False
+    agent._limb_prev_angle_log_prob[:4] = math.log(0.15)
+    agent._limb_prev_torque_log_prob[:4] = math.log(0.15)
+    agent._limb_prev_torque_log_prob[2] = math.log(0.30)  # Torque 0.20 < 0.27 on Limb 2 triggers!
+
+    mcts_calls["count"] = 0
+    _ = agent.select_action(obs, deterministic=False, limb_kinematics=kin)
+    assert mcts_calls["count"] == 1
+    assert agent._last_mcts_executed is True
+    assert bool(agent._last_resample_mask[2]) is True
+    assert bool(agent._last_resample_mask[0]) is False
+
+    # Case 3: Configurable threshold: raise action_prob_drop_threshold to 0.40 (requires >40% drop, i.e. < 0.60 * 0.30 = 0.18)
+    # Now 0.30 -> 0.20 (33.3% drop) must NOT trigger MCTS, whereas 0.35 -> 0.20 (42.9% drop < 0.21) MUST trigger!
+    agent.cfg.action_prob_drop_threshold = 0.40
+    agent._limb_target_angle_rad[:4, 0] = math.radians(25.0)
+    agent._limb_target_angle_rad[:4, 1] = math.radians(70.0)
+    agent._limb_stop_flag[:4, :] = False
+    agent._hinge_ready[:4, :] = False
+    agent._limb_waiting_stop[:4] = False
+    agent._limb_prev_angle_log_prob[:4] = math.log(0.30)
+    agent._limb_prev_torque_log_prob[:4] = math.log(0.30)
+
+    mcts_calls["count"] = 0
+    _ = agent.select_action(obs, deterministic=False, limb_kinematics=kin)
+    assert mcts_calls["count"] == 0
+    assert agent._last_mcts_executed is False
+
+    agent._limb_prev_torque_log_prob[1] = math.log(0.35)  # 0.60 * 0.35 = 0.21 > 0.20 -> triggers!
+    _ = agent.select_action(obs, deterministic=False, limb_kinematics=kin)
+    assert mcts_calls["count"] == 1
+    assert bool(agent._last_resample_mask[1]) is True
 
 

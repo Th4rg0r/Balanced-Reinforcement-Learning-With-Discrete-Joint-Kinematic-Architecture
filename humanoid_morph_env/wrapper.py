@@ -213,7 +213,7 @@ class MorphologicalHumanoidBRLWrapper(gym.Wrapper):
         mujoco.mj_setConst(model, data)
 
     def get_limb_kinematics(self) -> np.ndarray:
-        """Computes 19D current-geometry limb kinematics for waist, legs, and arms."""
+        """Computes 20D current-geometry limb kinematics for waist, legs, and arms."""
         model = self.mj_model
         data = self.mj_data
         torso_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "torso")
@@ -229,11 +229,14 @@ class MorphologicalHumanoidBRLWrapper(gym.Wrapper):
             ("right_arm", "right_upper_arm", "right_lower_arm"),
             ("left_arm", "left_upper_arm", "left_lower_arm"),
         ]
+        ref_ankle_len = 0.4 * math.sqrt(2.0)
         k_list = []
+        tip_z_list = []
         for name, a_name, d_name in specs:
             if a_name is None:
                 t_fwd = torso_xmat[:, 0]
                 w_yaw, w_pitch = compute_segment_angles_norm(t_fwd)
+                tip_z_list.append(float(torso_xpos[2]))
                 k_list.append(
                     [
                         0.0,
@@ -275,6 +278,8 @@ class MorphologicalHumanoidBRLWrapper(gym.Wrapper):
                         v_ankle_world = v_limb_world
                     ankle_length = float(np.linalg.norm(v_ankle_world))
                     v_ankle_torso = torso_xmat.T @ v_ankle_world
+                    tip_world = data.xpos[d_id] + v_ankle_world
+                    tip_z_list.append(float(tip_world[2]))
 
                     limb_torso_yaw, limb_torso_pitch = compute_segment_angles_norm(v_limb_torso)
                     ankle_torso_yaw, ankle_torso_pitch = compute_segment_angles_norm(v_ankle_torso)
@@ -310,7 +315,11 @@ class MorphologicalHumanoidBRLWrapper(gym.Wrapper):
                         ]
                     )
                 else:
+                    tip_z_list.append(0.0)
                     k_list.append([0.0] * 19)
+        min_tip_z = min(tip_z_list) if tip_z_list else 0.0
+        for idx, row in enumerate(k_list):
+            row.append(max(0.0, float((tip_z_list[idx] - min_tip_z) / ref_ankle_len)))
         return np.array(k_list, dtype=np.float32)
 
     def _add_sensor_noise(self, obs: np.ndarray) -> np.ndarray:

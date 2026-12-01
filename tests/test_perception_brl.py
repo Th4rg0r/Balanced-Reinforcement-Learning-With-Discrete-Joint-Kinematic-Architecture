@@ -323,7 +323,8 @@ def test_humanoid_wrapper_perception_integration() -> None:
         assert "perceived_tweak_vector" in info
         assert "perception_metrics" in info
         assert "limb_kinematics" in info
-        assert info["limb_kinematics"].shape == (5, 19)
+        assert info["limb_kinematics"].shape == (5, 20)
+        assert np.min(info["limb_kinematics"][:, 19]) == pytest.approx(0.0, abs=1e-6)
         assert "limb_kinematics_exactness" in info["perception_metrics"]
         assert "brl_metrics" in info
 

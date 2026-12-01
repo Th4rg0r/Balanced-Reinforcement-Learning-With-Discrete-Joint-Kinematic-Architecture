@@ -308,11 +308,13 @@ class MorphologicalDogBRLWrapper(gym.Env):
         return np.clip(noisy_obs, -100.0, 100.0).astype(np.float32)
 
     def get_limb_kinematics(self) -> np.ndarray:
-        """Computes 19D current-geometry limb kinematics for 4 legs."""
+        """Computes 20D current-geometry limb kinematics for 4 legs."""
         torso_xpos = self.data.xpos[self.torso_body_id]
         torso_xmat = self.data.xmat[self.torso_body_id].reshape(3, 3)
         legs = ["fr", "fl", "rr", "rl"]
+        ref_ankle_len = 0.4 * math.sqrt(2.0)
         k_list = []
+        tip_z_list = []
         for l in legs:
             a_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, f"{l}_hip")
             f_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, f"{l}_calf")
@@ -331,6 +333,8 @@ class MorphologicalDogBRLWrapper(gym.Env):
                     v_ankle_world = v_limb_world
                 ankle_length = float(np.linalg.norm(v_ankle_world))
                 v_ankle_torso = torso_xmat.T @ v_ankle_world
+                tip_world = self.data.xpos[f_id] + v_ankle_world
+                tip_z_list.append(float(tip_world[2]))
 
                 limb_torso_yaw, limb_torso_pitch = compute_segment_angles_norm(v_limb_torso)
                 ankle_torso_yaw, ankle_torso_pitch = compute_segment_angles_norm(v_ankle_torso)
@@ -366,6 +370,7 @@ class MorphologicalDogBRLWrapper(gym.Env):
                     ]
                 )
             else:
+                tip_z_list.append(0.0)
                 k_list.append(
                     [
                         0.188,
@@ -389,6 +394,9 @@ class MorphologicalDogBRLWrapper(gym.Env):
                         0.0,
                     ]
                 )
+        min_tip_z = min(tip_z_list) if tip_z_list else 0.0
+        for idx, row in enumerate(k_list):
+            row.append(max(0.0, float((tip_z_list[idx] - min_tip_z) / ref_ankle_len)))
         return np.array(k_list, dtype=np.float32)
 
     def reset(
