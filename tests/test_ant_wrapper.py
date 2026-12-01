@@ -678,7 +678,7 @@ def test_random_training_leg_count_sector_angles_and_spawn_yaw() -> None:
             mask = info["morphology_mask"]
             assert np.all(mask[: 2 * n_legs] == 1.0)
             assert np.all(mask[2 * n_legs :] == 0.0)
-            assert info["limb_kinematics"].shape == (n_legs, 20)
+            assert info["limb_kinematics"].shape == (n_legs, 27)
             assert np.min(info["limb_kinematics"][:, 19]) == pytest.approx(0.0, abs=1e-6)
 
             # Verify each leg angle belongs to a distinct sector of width 2*pi / n_legs
@@ -832,7 +832,7 @@ def test_current_geometry_19d_limb_kinematics() -> None:
         mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
 
         kin = wrapper.get_limb_kinematics()
-        assert kin.shape == (4, 20)
+        assert kin.shape == (4, 27)
         # All 4 legs pointing straight vertical down at equal length -> all ankle tips at equal height -> all 0.0
         assert np.allclose(kin[:, 19], 0.0, atol=1e-5)
 
@@ -878,15 +878,15 @@ def test_current_geometry_19d_limb_kinematics() -> None:
         assert kin_rot[3, 13] == pytest.approx(1.0, abs=1e-4)
         assert kin_rot[3, 14] == pytest.approx(0.0, abs=1e-4)
 
-        # Command angles (cols 15, 16) & range angles (cols 17, 18):
+        # Bijective command angles (cols 15, 16) & range angles (cols 17, 18):
         # Set hip = +15 deg (midpoint 0 deg, range [-30, 30]) and ankle = 65 deg (midpoint 50 deg, range [30, 70])
         for i in range(4):
             wrapper.mj_data.qpos[7 + 2 * i] = math.radians(15.0)
             wrapper.mj_data.qpos[7 + 2 * i + 1] = math.radians(65.0)
         mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
         kin_cmd = wrapper.get_limb_kinematics()
-        assert np.allclose(kin_cmd[:, 15], 15.0 / 90.0, atol=1e-4)
-        assert np.allclose(kin_cmd[:, 16], 15.0 / 90.0, atol=1e-4)
+        assert np.allclose(kin_cmd[:, 15], 15.0 / 30.0, atol=1e-4)
+        assert np.allclose(kin_cmd[:, 16], 15.0 / 20.0, atol=1e-4)
         assert np.allclose(kin_cmd[:, 17], 15.0 / 30.0, atol=1e-4)
         assert np.allclose(kin_cmd[:, 18], 15.0 / 20.0, atol=1e-4)
 
@@ -922,6 +922,71 @@ def test_current_geometry_19d_limb_kinematics() -> None:
         assert kin_scaled[2, 19] == pytest.approx(1.6 - 0.675, abs=1e-4)
     finally:
         wrapper.close()
+
+
+def test_limb_kinematics_27d_jacobians_velocities_and_contacts() -> None:
+    """Verifies cols 20..26: joint velocities, ground contact flag, left/right hip forward Jacobian
+    symmetry, front/back ankle propulsion Jacobian signs, and 180-deg yaw rotation invariance.
+    """
+    import math
+    import mujoco
+
+    wrapper = MorphologicalAntBRLWrapper(env_id="Ant-v5", use_contact_forces=False)
+    try:
+        wrapper.reset(seed=0)
+        # Canonical 4-leg Ant: Leg 1 (+X,+Y FL), Leg 2 (-X,+Y BL), Leg 3 (-X,-Y BR), Leg 4 (+X,-Y FR)
+        wrapper.mj_data.qpos[:] = wrapper._init_qpos
+        wrapper.mj_data.qpos[2] = 2.0  # Lift high in the air -> no ground contacts
+        wrapper.mj_data.qvel[:] = 0.0
+        wrapper.mj_data.qvel[6] = 5.0    # Leg 1 hip +5 rad/s
+        wrapper.mj_data.qvel[7] = -10.0  # Leg 1 ankle -10 rad/s
+        mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+
+        kin_air = wrapper.get_limb_kinematics()
+        assert kin_air.shape == (4, 27)
+        assert kin_air[0, 20] == pytest.approx(math.tanh(0.5), abs=1e-5)
+        assert kin_air[0, 21] == pytest.approx(math.tanh(-1.0), abs=1e-5)
+        assert np.allclose(kin_air[:, 22], 0.0)  # Airborne -> 0 contact
+
+        # Left legs (0, 1) have hip_jac_fwd < 0 (+hip swings foot -X backward);
+        # Right legs (2, 3) have hip_jac_fwd > 0 (+hip swings foot +X forward)!
+        assert kin_air[0, 23] < -0.2 and kin_air[1, 23] < -0.2
+        assert kin_air[2, 23] > 0.2 and kin_air[3, 23] > 0.2
+        assert kin_air[0, 23] == pytest.approx(-kin_air[3, 23], abs=1e-4)
+
+        # At q_ankle = 0 deg (horizontal capsule), +ankle moves tip purely vertically down (jac_fwd == 0, jac_up < 0)
+        assert np.all(kin_air[:, 26] < -0.1)
+        assert np.allclose(kin_air[:, 25], 0.0, atol=1e-5)
+
+        # At physical standing midpoint q_ankle = 50 deg (in [30, 70] deg), +ankle pulls inward:
+        # Front legs (0, 3) have ankle_jac_fwd < 0 (propels body +X); Back legs (1, 2) have ankle_jac_fwd > 0!
+        for i in range(4):
+            wrapper.mj_data.qpos[7 + 2 * i + 1] = math.radians(50.0)
+        mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+        kin_50 = wrapper.get_limb_kinematics()
+        assert np.all(kin_50[:, 26] < -0.1)
+        assert kin_50[0, 25] < -0.15 and kin_50[3, 25] < -0.15
+        assert kin_50[1, 25] > 0.15 and kin_50[2, 25] > 0.15
+
+        # Rotate torso by 180 deg yaw: Left/Right world-forward hip & ankle Jacobians flip sign automatically!
+        wrapper.mj_data.qpos[3:7] = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+        kin_180 = wrapper.get_limb_kinematics()
+        assert kin_180[0, 23] == pytest.approx(-kin_50[0, 23], abs=1e-4)
+        assert kin_180[3, 23] == pytest.approx(-kin_50[3, 23], abs=1e-4)
+        assert kin_180[0, 25] == pytest.approx(-kin_50[0, 25], abs=1e-4)
+
+        # Lower torso so feet contact the floor -> foot_contact == 1.0
+        wrapper.mj_data.qpos[:] = wrapper._init_qpos
+        wrapper.mj_data.qpos[2] = 0.28
+        for i in range(4):
+            wrapper.mj_data.qpos[7 + 2 * i + 1] = math.radians(65.0)
+        mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+        kin_ground = wrapper.get_limb_kinematics()
+        assert np.sum(kin_ground[:, 22]) >= 1.0
+    finally:
+        wrapper.close()
+
 
 
 

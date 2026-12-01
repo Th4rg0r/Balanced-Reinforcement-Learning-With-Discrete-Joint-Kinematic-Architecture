@@ -24,6 +24,7 @@ class MCTSNode:
         "sampled_peaks",
         "chosen_peak",
         "sampled_joint_commands",
+        "sampled_joint_commands_np",
         "chosen_joint_command",
         "visit_counts",
         "virtual_counts",
@@ -54,6 +55,7 @@ class MCTSNode:
         self.sampled_joint_commands: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = (
             sampled_joint_commands
         )
+        self.sampled_joint_commands_np: Optional[np.ndarray] = None
         self.chosen_joint_command: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
 
         if sampled_actions is not None and prior_weights is not None:
@@ -262,6 +264,10 @@ class SampledContinuousMCTS:
                 mode_commitment_prob=(0.0 if deterministic else float(mode_commitment_prob)),
                 deterministic_candidates=deterministic,
             )
+            if getattr(self.actor_head, "joint_ready_mode", False):
+                self.actor_head.set_active_joint_ready_context(
+                    joint_ranges_rad=getattr(self.actor_head, "_active_joint_ranges_rad", None)
+                )
             eff_k_act = len(root.prior_weights)
             if not deterministic and eff_root_exp > 0.0 and eff_k_act > 0:
                 noise = np.random.dirichlet([self.root_dirichlet_alpha] * eff_k_act)
@@ -419,6 +425,13 @@ class SampledContinuousMCTS:
                 root.chosen_peak = int(root.sampled_peaks[chosen_idx])
             if root.sampled_joint_commands is not None:
                 a_cmd, t_cmd, s_cmd = root.sampled_joint_commands
+                root.sampled_joint_commands_np = (
+                    torch.stack([a_cmd, t_cmd, s_cmd], dim=-1)
+                    .detach()
+                    .cpu()
+                    .numpy()
+                    .astype(np.float32)
+                )
                 if 0 <= chosen_idx < a_cmd.shape[0]:
                     root.chosen_joint_command = (
                         a_cmd[chosen_idx].detach().cpu().numpy(),

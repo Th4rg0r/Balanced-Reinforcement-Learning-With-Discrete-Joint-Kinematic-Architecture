@@ -17,14 +17,14 @@ from la_mcts.sampled_mcts import SampledContinuousMCTS
 
 
 def test_harmonic_kinematic_embedding():
-    """Verifies that encode_kinematics maps 20D (or legacy 5D/8D/11D/19D) to 36D with harmonic continuity."""
+    """Verifies that encode_kinematics maps 27D (or legacy 5D/8D/11D/19D/20D) to 43D with harmonic continuity."""
     kin = torch.tensor([
-        [0.2, -0.2, 0.0, -1.0, 0.0, -1.0, 0.5, -1.0, 0.0, -1.0, 0.5, 0.28, 0.56, 1.0, 0.0, 0.1, 0.2, 0.3, 0.4, 0.0],
-        [0.2, -0.2, 0.0,  1.0, 0.0,  1.0, 0.5,  1.0, 0.0,  1.0, 0.5, 0.28, 0.56, 1.0, 0.0, 0.1, 0.2, 0.3, 0.4, 1.0],
+        [0.2, -0.2, 0.0, -1.0, 0.0, -1.0, 0.5, -1.0, 0.0, -1.0, 0.5, 0.28, 0.56, 1.0, 0.0, 0.1, 0.2, 0.3, 0.4, 0.0, 0.1, -0.2, 1.0, -0.7, -0.7, -0.3, -0.7],
+        [0.2, -0.2, 0.0,  1.0, 0.0,  1.0, 0.5,  1.0, 0.0,  1.0, 0.5, 0.28, 0.56, 1.0, 0.0, 0.1, 0.2, 0.3, 0.4, 1.0, 0.1, -0.2, 1.0, -0.7, -0.7, -0.3, -0.7],
     ], dtype=torch.float32)
 
     emb = MorphologicalLimbHead.encode_kinematics(kin)
-    assert emb.shape == (2, 36)
+    assert emb.shape == (2, 43)
 
     # Periodic continuity across -pi (-1.0) / +pi (+1.0) boundary for all yaw angles
     assert torch.allclose(emb[0, 4], emb[1, 4], atol=1e-5)   # cos(pi * limb_torso_yaw)
@@ -35,18 +35,13 @@ def test_harmonic_kinematic_embedding():
     assert torch.allclose(emb[0, 17], emb[1, 17], atol=1e-5) # sin(pi * limb_world_yaw)
     assert torch.allclose(emb[0, 22], emb[1, 22], atol=1e-5) # cos(pi * ankle_world_yaw)
     assert torch.allclose(emb[0, 23], emb[1, 23], atol=1e-5) # sin(pi * ankle_world_yaw)
-    # Tail 9D features (lengths, world pos, cmd angles, range angles, tip_height_norm) preserved at indices 27..36
-    assert torch.allclose(emb[:, 27:], kin[:, 11:20], atol=1e-6)
+    # Tail 16D features preserved at indices 27..43
+    assert torch.allclose(emb[:, 27:], kin[:, 11:27], atol=1e-6)
 
-    # Legacy 5D, 8D, 11D, and 19D input backward compatibility
-    emb_legacy_5 = MorphologicalLimbHead.encode_kinematics(kin[:, :5])
-    assert emb_legacy_5.shape == (2, 36)
-    emb_legacy_8 = MorphologicalLimbHead.encode_kinematics(kin[:, :8])
-    assert emb_legacy_8.shape == (2, 36)
-    emb_legacy_11 = MorphologicalLimbHead.encode_kinematics(kin[:, :11])
-    assert emb_legacy_11.shape == (2, 36)
-    emb_legacy_19 = MorphologicalLimbHead.encode_kinematics(kin[:, :19])
-    assert emb_legacy_19.shape == (2, 36)
+    # Legacy 5D, 8D, 11D, 19D, and 20D input backward compatibility
+    for legacy_d in (5, 8, 11, 19, 20):
+        emb_legacy = MorphologicalLimbHead.encode_kinematics(kin[:, :legacy_d])
+        assert emb_legacy.shape == (2, 43)
 
 
 def test_torso_leg_xyz_angle_diff_in_transformer_embedding():
@@ -218,20 +213,20 @@ def test_actor_head_all_environments_shape():
 
 
 def test_env_wrappers_provide_limb_kinematics():
-    """Verifies that Ant, Dog, and Humanoid wrappers provide 20D limb_kinematics in reset() and step()."""
+    """Verifies that Ant, Dog, and Humanoid wrappers provide 27D limb_kinematics in reset() and step()."""
     # Ant
     ant_env = MorphologicalAntBRLWrapper()
     obs_ant, info_ant = ant_env.reset()
     assert "limb_kinematics" in info_ant
     kin_ant = info_ant["limb_kinematics"]
-    assert kin_ant.shape == (4, 20)
+    assert kin_ant.shape == (4, 27)
     assert np.all(np.abs(kin_ant[:, 3:11]) <= 1.0 + 1e-6)
     assert np.all(kin_ant[:, 11:13] > 0.0)
     assert np.all(np.abs(kin_ant[:, 13:19]) <= 1.0 + 1e-6)
     assert np.min(kin_ant[:, 19]) == pytest.approx(0.0, abs=1e-6)
     _, _, _, _, step_info_ant = ant_env.step(np.zeros(8, dtype=np.float32))
     assert "limb_kinematics" in step_info_ant
-    assert step_info_ant["limb_kinematics"].shape == (4, 20)
+    assert step_info_ant["limb_kinematics"].shape == (4, 27)
     assert np.min(step_info_ant["limb_kinematics"][:, 19]) == pytest.approx(0.0, abs=1e-6)
 
     # Dog
@@ -239,24 +234,24 @@ def test_env_wrappers_provide_limb_kinematics():
     obs_dog, info_dog = dog_env.reset()
     assert "limb_kinematics" in info_dog
     kin_dog = info_dog["limb_kinematics"]
-    assert kin_dog.shape == (4, 20)
+    assert kin_dog.shape == (4, 27)
     assert np.all(np.abs(kin_dog[:, 3:11]) <= 1.0 + 1e-6)
     assert np.min(kin_dog[:, 19]) == pytest.approx(0.0, abs=1e-6)
     _, _, _, _, step_info_dog = dog_env.step(np.zeros(12, dtype=np.float32))
     assert "limb_kinematics" in step_info_dog
-    assert step_info_dog["limb_kinematics"].shape == (4, 20)
+    assert step_info_dog["limb_kinematics"].shape == (4, 27)
 
     # Humanoid
     hum_env = MorphologicalHumanoidBRLWrapper()
     obs_hum, info_hum = hum_env.reset()
     assert "limb_kinematics" in info_hum
     kin_hum = info_hum["limb_kinematics"]
-    assert kin_hum.shape == (5, 20)
+    assert kin_hum.shape == (5, 27)
     assert np.all(np.abs(kin_hum[:, 3:11]) <= 1.0 + 1e-6)
     assert np.min(kin_hum[:, 19]) == pytest.approx(0.0, abs=1e-6)
     _, _, _, _, step_info_hum = hum_env.step(np.zeros(17, dtype=np.float32))
     assert "limb_kinematics" in step_info_hum
-    assert step_info_hum["limb_kinematics"].shape == (5, 20)
+    assert step_info_hum["limb_kinematics"].shape == (5, 27)
 
 
 def test_agent_get_limb_movement():
@@ -529,7 +524,9 @@ def test_six_head_joint_ready_distribution_shapes_and_bounds():
 
 
 def test_absolute_degree_mapping_hip_and_ankle():
-    """Verifies [-1, 1] maps to exact mid_deg ± 90 deg for both hip [-30, 30] and ankle [30, 70]."""
+    """Verifies [-1, 1] maps bijectively onto [r_min, r_max] for hip [-30, 30] and ankle [30, 70],
+    and verifies smooth proportional-damped servoing with gravity-holding support.
+    """
     ranges_deg = torch.tensor(
         [
             [[-30.0, 30.0], [30.0, 70.0]],
@@ -544,32 +541,39 @@ def test_absolute_degree_mapping_hip_and_ankle():
     assert torch.allclose(torch.rad2deg(raw_0), torch.tensor([[0.0, 50.0]]), atol=1e-4)
     assert torch.allclose(torch.rad2deg(reach_0), torch.tensor([[0.0, 50.0]]), atol=1e-4)
 
-    # +15 deg -> norm = 15 / 90: exact +15 deg offset from midpoint on both (15 deg hip, 65 deg ankle)
-    norm_15 = torch.full((1, 2), 15.0 / 90.0, dtype=torch.float32)
-    raw_15, reach_15 = MorphologicalLimbHead.angle_norm_to_target_rad(norm_15, ranges_rad)
-    assert torch.allclose(torch.rad2deg(raw_15), torch.tensor([[15.0, 65.0]]), atol=1e-4)
-    assert torch.allclose(torch.rad2deg(reach_15), torch.tensor([[15.0, 65.0]]), atol=1e-4)
+    # +0.5 -> +half_range * 0.5 (+15 deg hip, +60 deg ankle)
+    norm_half = torch.full((1, 2), 0.5, dtype=torch.float32)
+    raw_h, reach_h = MorphologicalLimbHead.angle_norm_to_target_rad(norm_half, ranges_rad)
+    assert torch.allclose(torch.rad2deg(raw_h), torch.tensor([[15.0, 60.0]]), atol=1e-4)
+    assert torch.allclose(torch.rad2deg(reach_h), torch.tensor([[15.0, 60.0]]), atol=1e-4)
 
-    # +35 deg -> norm = 35 / 90: raw target is +35 deg from midpoint (35 deg hip, 85 deg ankle),
-    # and arrival target clamps to physical range limits (30 deg hip, 70 deg ankle)
-    norm_35 = torch.full((1, 2), 35.0 / 90.0, dtype=torch.float32)
-    raw_35, reach_35 = MorphologicalLimbHead.angle_norm_to_target_rad(norm_35, ranges_rad)
-    assert torch.allclose(torch.rad2deg(raw_35), torch.tensor([[35.0, 85.0]]), atol=1e-4)
-    assert torch.allclose(torch.rad2deg(reach_35), torch.tensor([[30.0, 70.0]]), atol=1e-4)
+    # +1.0 / -1.0 -> exact physical limits (+30/+70 and -30/+30)
+    norm_max = torch.ones((1, 2), dtype=torch.float32)
+    _, reach_max = MorphologicalLimbHead.angle_norm_to_target_rad(norm_max, ranges_rad)
+    assert torch.allclose(torch.rad2deg(reach_max), torch.tensor([[30.0, 70.0]]), atol=1e-4)
+    _, reach_min = MorphologicalLimbHead.angle_norm_to_target_rad(-norm_max, ranges_rad)
+    assert torch.allclose(torch.rad2deg(reach_min), torch.tensor([[-30.0, 30.0]]), atol=1e-4)
 
-    # Motor torque sign follows target_angle - current_angle, and stop=1 sets torque to 0
-    cur_rad = torch.deg2rad(torch.tensor([[20.0, 60.0]], dtype=torch.float32))
+    # Smooth proportional servo: |err| >= 15 deg saturates at ±torque_pos; small sag holds proportionally!
+    cur_far = torch.deg2rad(torch.tensor([[-5.0, 40.0]], dtype=torch.float32))  # err = +20 deg, +20 deg >= 15 deg
     torque_pos = torch.tensor([[0.6, 0.8]], dtype=torch.float32)
     stop_none = torch.zeros((1, 2), dtype=torch.float32)
-    torques = MorphologicalLimbHead.compute_motor_torques(
-        norm_15, torque_pos, stop_none, cur_rad, ranges_rad
+    torques_far = MorphologicalLimbHead.compute_motor_torques(
+        norm_half, torque_pos, stop_none, cur_far, ranges_rad
     )
-    # Hip target 15 < cur 20 -> -0.6; Ankle target 65 > cur 60 -> +0.8
-    assert torch.allclose(torques, torch.tensor([[-0.6, 0.8]]), atol=1e-5)
+    assert torch.allclose(torques_far, torch.tensor([[0.6, 0.8]]), atol=1e-5)
+
+    # Near target (e.g. stance ankle sagging 5 deg below 60 deg at 55 deg even when ready): holds +(5/15)*0.8!
+    cur_near = torch.deg2rad(torch.tensor([[20.0, 55.0]], dtype=torch.float32))  # err = -5 deg, +5 deg
+    torques_near = MorphologicalLimbHead.compute_motor_torques(
+        norm_half, torque_pos, stop_none, cur_near, ranges_rad,
+        hinge_ready_mask=torch.ones((1, 2), dtype=torch.float32),
+    )
+    assert torch.allclose(torques_near, torch.tensor([[-0.6 * (5.0 / 15.0), 0.8 * (5.0 / 15.0)]]), atol=1e-5)
 
     stop_hip = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
     torques_stopped = MorphologicalLimbHead.compute_motor_torques(
-        norm_15, torque_pos, stop_hip, cur_rad, ranges_rad
+        norm_half, torque_pos, stop_hip, cur_far, ranges_rad
     )
     assert torch.allclose(torques_stopped, torch.tensor([[0.0, 0.8]]), atol=1e-5)
 
@@ -627,19 +631,26 @@ def test_per_limb_multi_step_execution_and_all_stop_recalculation():
     agent._hinge_ready[1, :] = True
     agent._limb_waiting_stop[1] = True
 
-    # Step 1: Joint 0's hip reaches +20 deg early, but Joint 0's knee is only at +55 deg (not at +65 deg yet).
+    # Step 1: Joint 0's hip reaches +20 deg early, while Joint 0's knee is at +55 deg (10 deg away from +65 deg).
     obs1 = obs0.copy()
-    obs1[5] = math.radians(20.0)       # Joint 0 hip reached target!
-    obs1[6] = math.radians(55.0)       # Joint 0 knee still moving toward 65 deg
+    obs1[5] = math.radians(20.0)       # Joint 0 hip at exact target (err=0 -> 0.0 torque, holds if sagging)
+    obs1[6] = math.radians(55.0)       # Joint 0 knee 10 deg away -> proportional (10/15)*0.75 = +0.50 torque
     act1 = agent.select_action(obs1, deterministic=False)
     # Neither Joint 0 nor waiting Joint 1 should resample yet because Joint 0's knee is not ready!
     assert not np.any(agent._last_resample_mask[:4])
-    # Joint 0's hip must have stopped at 0.0 torque while Joint 0's knee continues with +0.75 torque
     assert act1[0] == pytest.approx(0.0, abs=1e-6)
-    assert act1[1] == pytest.approx(0.75, abs=1e-6)
+    assert act1[1] == pytest.approx((10.0 / 15.0) * 0.75, abs=1e-5)
     # Waiting Joint 1 has 0.0 torque on both ankles
     assert act1[2] == pytest.approx(0.0, abs=1e-6)
     assert act1[3] == pytest.approx(0.0, abs=1e-6)
+
+    # Verify gravity-holding support: if Joint 0's ready hip sags 3 deg below target (17 deg < 20 deg)
+    # while Joint 0's knee is still moving, it applies +(3/15)*0.75 = +0.15 holding torque instead of going limp!
+    obs1_sag = obs1.copy()
+    obs1_sag[5] = math.radians(17.0)
+    act1_sag = agent.select_action(obs1_sag, deterministic=False)
+    assert not np.any(agent._last_resample_mask[:4])
+    assert act1_sag[0] == pytest.approx((3.0 / 15.0) * 0.75, abs=1e-5)
 
     # Step 2: Now Joint 0's knee also reaches +65 deg (while Joints 2 and 3 are still at 5 deg / 55 deg).
     obs2 = obs1.copy()
@@ -673,7 +684,7 @@ def test_dynamic_prob_drop_recalculation_and_mcts_skip(monkeypatch):
         n_sim=4,
         k_act=4,
         joint_ready_mode=True,
-        joint_ready_require_all_ankles=False,
+        joint_ready_require_all_ankles=True,
         angle_tolerance_deg=5.0,
         max_limb_action_steps=0,
         action_prob_drop_threshold=0.10,
@@ -694,7 +705,7 @@ def test_dynamic_prob_drop_recalculation_and_mcts_skip(monkeypatch):
     for l_idx in range(4):
         obs[5 + 2 * l_idx] = 0.0
         obs[5 + 2 * l_idx + 1] = math.radians(50.0)
-    kin = np.zeros((4, 20), dtype=np.float32)
+    kin = np.zeros((4, 27), dtype=np.float32)
 
     # Initial step runs MCTS once to choose initial commands
     _ = agent.select_action(obs, deterministic=False, limb_kinematics=kin)
@@ -702,8 +713,8 @@ def test_dynamic_prob_drop_recalculation_and_mcts_skip(monkeypatch):
     assert agent._last_mcts_executed is True
 
     # Force all 4 limbs into an active ongoing movement toward (+25 deg hip, +70 deg ankle)
-    agent._limb_target_angle_norm[:4, 0] = 25.0 / 90.0
-    agent._limb_target_angle_norm[:4, 1] = 20.0 / 90.0
+    agent._limb_target_angle_norm[:4, 0] = 25.0 / 30.0
+    agent._limb_target_angle_norm[:4, 1] = 1.0
     agent._limb_target_angle_rad[:4, 0] = math.radians(25.0)
     agent._limb_target_angle_rad[:4, 1] = math.radians(70.0)
     agent._limb_start_angle_rad[:4, 0] = 0.0
@@ -788,5 +799,88 @@ def test_dynamic_prob_drop_recalculation_and_mcts_skip(monkeypatch):
     _ = agent.select_action(obs, deterministic=False, limb_kinematics=kin)
     assert mcts_calls["count"] == 1
     assert bool(agent._last_resample_mask[1]) is True
+
+
+def test_joint_command_policy_loss_and_hexapod_backbone_tokens():
+    """Verifies:
+    1) Network 1 (SelfAttentionBackbone) distinguishes Hexapod legs 5 & 6 via per-limb tokens even when 27D obs is identical.
+    2) Network 2 policy loss trains angle_mu, torque_mu, and stop_logits on true joint_commands (angle, torque, stop)
+       even when executed motor torques are 0.0 (at target), without inflating std or forcing stop=1.
+    3) Legacy 20D/36D checkpoints load cleanly into the 27D/43D + limb-token agent.
+    """
+    cfg = LAMCTSConfig(
+        obs_dim=27,
+        max_action_dim=12,
+        n_sim=4,
+        k_act=4,
+        joint_ready_mode=True,
+        joint_ready_require_all_ankles=True,
+    )
+    agent = LatentActionMCTSAgent(config=cfg, device="cpu")
+
+    # 1) Network 1 sees Hexapod legs 5 & 6 via limb_kinematics tokens
+    obs_t = torch.zeros((1, 27), dtype=torch.float32)
+    ctx_t = torch.zeros((1, 18), dtype=torch.float32)
+    kin_hex_a = torch.zeros((1, 6, 27), dtype=torch.float32)
+    kin_hex_a[:, :, 11:13] = 0.35
+    kin_hex_b = kin_hex_a.clone()
+    # Change ONLY legs 5 & 6 (indices 4 & 5, which are truncated out of 27D obs!)
+    kin_hex_b[:, 4, 17:19] = torch.tensor([0.8, -0.7])
+    kin_hex_b[:, 5, 19] = 0.9
+    with torch.no_grad():
+        z_a = agent.backbone(obs_t, context=ctx_t, limb_kinematics=kin_hex_a)
+        z_b = agent.backbone(obs_t, context=ctx_t, limb_kinematics=kin_hex_b)
+    assert torch.norm(z_a - z_b).item() > 1e-3
+
+    # 2) Network 2 trains cleanly on true joint_commands even when motor actions are 0.0
+    actor = MultiPeakGMMActorHead(
+        latent_dim=32,
+        action_dim=8,
+        num_peaks=2,
+        joints_per_limb=2,
+        joint_ready_mode=True,
+        num_angle_peaks=2,
+        num_torque_peaks=2,
+        log_std_bounds=(-2.0, -0.15),
+    )
+    opt = torch.optim.Adam(actor.parameters(), lr=1e-2)
+    z_fixed = torch.ones((4, 32), dtype=torch.float32) * 0.5
+    kin_4 = torch.zeros((4, 4, 27), dtype=torch.float32)
+    kin_4[:, :, 11:13] = 0.4
+    zero_motor = torch.zeros((4, 1, 8), dtype=torch.float32)  # Hinge already at target -> 0 motor torque!
+    true_jcmd = torch.zeros((4, 1, 4, 2, 3), dtype=torch.float32)
+    true_jcmd[..., 0] = -0.60  # True target angle_norm = -0.60 (NOT 0.0!)
+    true_jcmd[..., 1] = 0.80   # True positive torque = 0.80 (NOT 0.0!)
+    true_jcmd[..., 2] = 0.0    # True stop flag = 0.0 (NOT 1.0!)
+
+    for _ in range(60):
+        opt.zero_grad()
+        lp, _, _, _ = actor.compute_log_prob_pre_tanh_and_entropy(
+            z_fixed, zero_motor, limb_kinematics=kin_4, joint_commands=true_jcmd
+        )
+        (-lp.mean()).backward()
+        opt.step()
+
+    with torch.no_grad():
+        params_trained = actor.get_joint_ready_distribution_params(z_fixed[:1], limb_kinematics=kin_4[:1])
+        stop_prob = torch.sigmoid(params_trained.stop_logits).mean().item()
+        best_a = torch.argmax(params_trained.angle_logits, dim=-1, keepdim=True).unsqueeze(-1).expand(1, 4, 1, 2)
+        best_t = torch.argmax(params_trained.torque_logits, dim=-1, keepdim=True).unsqueeze(-1).expand(1, 4, 1, 2)
+        pred_angle = torch.tanh(torch.gather(params_trained.angle_mu, 2, best_a)).mean().item()
+        pred_torque = (0.5 * (torch.tanh(torch.gather(params_trained.torque_mu, 2, best_t)) + 1.0)).mean().item()
+    assert stop_prob < 0.20, f"stop_prob should stay low (~0), got {stop_prob}"
+    assert abs(pred_angle - (-0.60)) < 0.15, f"pred_angle should converge near -0.60, got {pred_angle}"
+    assert abs(pred_torque - 0.80) < 0.15, f"pred_torque should converge near 0.80, got {pred_torque}"
+
+    # 3) Legacy 36D kin_proj and pre-limb-token backbone state_dict load cleanly
+    legacy_sd = agent.state_dict()
+    legacy_sd["actor_head"]["limb_head.kin_proj.0.weight"] = legacy_sd["actor_head"]["limb_head.kin_proj.0.weight"][:, :36].clone()
+    legacy_sd["backbone"].pop("tokenizer.history_pos_embedding", None)
+    for k in list(legacy_sd["backbone"].keys()):
+        if k.startswith("tokenizer.limb_"):
+            legacy_sd["backbone"].pop(k)
+    agent_reloaded = LatentActionMCTSAgent(config=cfg, device="cpu")
+    agent_reloaded.load_state_dict(legacy_sd)
+
 
 

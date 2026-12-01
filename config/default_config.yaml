@@ -7,11 +7,13 @@ la_mcts:
   l_enc: 2
   latent_dim: 256
   joint_ready_mode: true
-  joint_ready_require_all_ankles: false
+  joint_ready_require_all_ankles: true
   num_angle_peaks: 2
   num_torque_peaks: 4
   num_peaks: 4
   angle_tolerance_deg: 5.0
+  servo_kp_deg: 15.0
+  servo_kd: 0.02
   max_limb_action_steps: 0
   action_prob_drop_threshold: 0.10
   log_std_bounds: [-2.0, -0.15]

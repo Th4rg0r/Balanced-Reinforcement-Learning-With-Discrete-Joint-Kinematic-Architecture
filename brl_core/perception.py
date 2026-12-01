@@ -605,44 +605,115 @@ class PerceptionDistortionFilter:
                 raw_tip_h = kin[:, 19] + (self._limb_pos_bias[:, 2] + tip_z_noise) / float(0.4 * math.sqrt(2.0))
                 distorted[:, 19] = np.maximum(0.0, raw_tip_h - float(np.min(raw_tip_h)))
 
-        # 2. Distort Limb Pointing / Angular Features via w[13]
+        # 2. Distort Limb Pointing / Angular Features via w[13] and Contact via w[15]
         if self._limb_rot_bias_std > 1e-6 or self._step_limb_rot_noise_std > 1e-6:
-            rot_noise = (
-                self._rng.normal(0.0, self._step_limb_rot_noise_std, size=(n_limbs, 2)).astype(np.float32)
-                if self._step_limb_rot_noise_std > 1e-6
-                else np.zeros((n_limbs, 2), dtype=np.float32)
-            )
-            raw_yaw = kin[:, 3] + self._limb_rot_bias[:, 0] + rot_noise[:, 0]
-            raw_pitch = kin[:, 4] + self._limb_rot_bias[:, 1] + rot_noise[:, 1]
             if kin.shape[1] >= 19:
-                distorted[:, 3] = ((raw_yaw + 1.0) % 2.0) - 1.0
-                distorted[:, 4] = np.clip(raw_pitch, -1.0, 1.0)
+                yaw_cols = [3, 5, 7, 9]
+                pitch_cols = [4, 6, 8, 10]
+                yaw_bias = np.concatenate(
+                    [
+                        self._limb_rot_bias[:, 0:1],
+                        self._limb_angle_diff_bias[:, 0:2],
+                        self._limb_world_rot_bias[:, 0:1],
+                    ],
+                    axis=1,
+                )
+                pitch_bias = np.concatenate(
+                    [
+                        self._limb_rot_bias[:, 1:2],
+                        self._limb_angle_diff_bias[:, 2:3],
+                        self._limb_world_rot_bias[:, 1:3],
+                    ],
+                    axis=1,
+                )
+                yaw_noise = (
+                    self._rng.normal(0.0, self._step_limb_rot_noise_std, size=(n_limbs, 4)).astype(np.float32)
+                    if self._step_limb_rot_noise_std > 1e-6
+                    else np.zeros((n_limbs, 4), dtype=np.float32)
+                )
+                pitch_noise = (
+                    self._rng.normal(0.0, self._step_limb_rot_noise_std, size=(n_limbs, 4)).astype(np.float32)
+                    if self._step_limb_rot_noise_std > 1e-6
+                    else np.zeros((n_limbs, 4), dtype=np.float32)
+                )
+                distorted[:, yaw_cols] = ((kin[:, yaw_cols] + yaw_bias + yaw_noise + 1.0) % 2.0) - 1.0
+                distorted[:, pitch_cols] = np.clip(kin[:, pitch_cols] + pitch_bias + pitch_noise, -0.5, 0.5)
+
+                pos_xy_noise = (
+                    self._rng.normal(0.0, self._step_limb_rot_noise_std, size=(n_limbs, 2)).astype(np.float32)
+                    if self._step_limb_rot_noise_std > 1e-6
+                    else np.zeros((n_limbs, 2), dtype=np.float32)
+                )
+                distorted[:, 13:15] = np.clip(kin[:, 13:15] + pos_xy_noise, -1.0, 1.0)
+
+                j_ang_noise = (
+                    self._rng.normal(0.0, self._step_limb_rot_noise_std, size=(n_limbs, 2)).astype(np.float32)
+                    if self._step_limb_rot_noise_std > 1e-6
+                    else np.zeros((n_limbs, 2), dtype=np.float32)
+                )
+                dist_range = np.clip(
+                    kin[:, 17:19] * float(self._joint_scale) + self._limb_rot_bias * 0.5 + j_ang_noise,
+                    -1.0,
+                    1.0,
+                )
+                distorted[:, 15:17] = dist_range
+                distorted[:, 17:19] = dist_range
+
+                if kin.shape[1] >= 22:
+                    jv_noise = (
+                        self._rng.normal(0.0, self._step_limb_rot_noise_std, size=(n_limbs, 2)).astype(np.float32)
+                        if self._step_limb_rot_noise_std > 1e-6
+                        else np.zeros((n_limbs, 2), dtype=np.float32)
+                    )
+                    distorted[:, 20:22] = np.clip(
+                        kin[:, 20:22] * float(self._joint_scale) + jv_noise, -1.0, 1.0
+                    )
+                if kin.shape[1] >= 27:
+                    jac_std = float(self._step_limb_pos_noise_std + self._step_limb_rot_noise_std)
+                    jac_noise = (
+                        self._rng.normal(0.0, jac_std, size=(n_limbs, 4)).astype(np.float32)
+                        if jac_std > 1e-6
+                        else np.zeros((n_limbs, 4), dtype=np.float32)
+                    )
+                    distorted[:, 23:27] = np.clip(kin[:, 23:27] + jac_noise, -2.5, 2.5)
             else:
+                rot_noise = (
+                    self._rng.normal(0.0, self._step_limb_rot_noise_std, size=(n_limbs, 2)).astype(np.float32)
+                    if self._step_limb_rot_noise_std > 1e-6
+                    else np.zeros((n_limbs, 2), dtype=np.float32)
+                )
+                raw_yaw = kin[:, 3] + self._limb_rot_bias[:, 0] + rot_noise[:, 0]
+                raw_pitch = kin[:, 4] + self._limb_rot_bias[:, 1] + rot_noise[:, 1]
                 distorted[:, 3] = raw_yaw % 1.0
                 distorted[:, 4] = np.clip(raw_pitch, 0.0, 1.0)
-            if kin.shape[1] >= 8:
-                diff_noise = (
-                    self._rng.normal(0.0, self._step_limb_rot_noise_std, size=(n_limbs, 3)).astype(np.float32)
-                    if self._step_limb_rot_noise_std > 1e-6
-                    else np.zeros((n_limbs, 3), dtype=np.float32)
-                )
-                raw_diff = kin[:, 5:8] + self._limb_angle_diff_bias + diff_noise
-                distorted[:, 5:8] = ((raw_diff + 1.0) % 2.0) - 1.0
-            if kin.shape[1] >= 11:
-                world_noise = (
-                    self._rng.normal(0.0, self._step_limb_rot_noise_std, size=(n_limbs, 3)).astype(np.float32)
-                    if self._step_limb_rot_noise_std > 1e-6
-                    else np.zeros((n_limbs, 3), dtype=np.float32)
-                )
-                raw_world = kin[:, 8:11] + self._limb_world_rot_bias + world_noise
-                distorted[:, 8:11] = ((raw_world + 1.0) % 2.0) - 1.0
-            if kin.shape[1] >= 19:
-                extra_noise = (
-                    self._rng.normal(0.0, self._step_limb_rot_noise_std, size=(n_limbs, 6)).astype(np.float32)
-                    if self._step_limb_rot_noise_std > 1e-6
-                    else np.zeros((n_limbs, 6), dtype=np.float32)
-                )
-                distorted[:, 13:19] = np.clip(kin[:, 13:19] + extra_noise, -1.0, 1.0)
+                if kin.shape[1] >= 8:
+                    diff_noise = (
+                        self._rng.normal(0.0, self._step_limb_rot_noise_std, size=(n_limbs, 3)).astype(np.float32)
+                        if self._step_limb_rot_noise_std > 1e-6
+                        else np.zeros((n_limbs, 3), dtype=np.float32)
+                    )
+                    raw_diff = kin[:, 5:8] + self._limb_angle_diff_bias + diff_noise
+                    distorted[:, 5:8] = ((raw_diff + 1.0) % 2.0) - 1.0
+                if kin.shape[1] >= 11:
+                    world_noise = (
+                        self._rng.normal(0.0, self._step_limb_rot_noise_std, size=(n_limbs, 3)).astype(np.float32)
+                        if self._step_limb_rot_noise_std > 1e-6
+                        else np.zeros((n_limbs, 3), dtype=np.float32)
+                    )
+                    raw_world = kin[:, 8:11] + self._limb_world_rot_bias + world_noise
+                    distorted[:, 8:11] = ((raw_world + 1.0) % 2.0) - 1.0
+
+        if kin.shape[1] >= 23 and (
+            abs(float(self._contact_scale) - 1.0) > 1e-6
+            or self._contact_deadzone > 1e-6
+            or self._step_contact_noise_std > 1e-6
+        ):
+            c_col = kin[:, 22] * float(self._contact_scale)
+            if self._step_contact_noise_std > 1e-6:
+                c_col = c_col + self._rng.normal(0.0, self._step_contact_noise_std, size=(n_limbs,)).astype(np.float32)
+            if self._contact_deadzone > 1e-6:
+                c_col = np.where(np.abs(c_col) < self._contact_deadzone, 0.0, c_col)
+            distorted[:, 22] = np.clip(c_col, 0.0, 1.0)
 
         # Telemetry
         pos_sq_err = float(np.mean(np.square(distorted[:, 0:3] - kin[:, 0:3])))

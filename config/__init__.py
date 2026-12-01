@@ -26,6 +26,8 @@ class LAMCTSConfig:
     num_torque_peaks: int = 4
     num_peaks: int = 4
     angle_tolerance_deg: float = 5.0
+    servo_kp_deg: float = 15.0
+    servo_kd: float = 0.02
     max_limb_action_steps: int = 0
     action_prob_drop_threshold: float = 0.10
     log_std_bounds: Tuple[float, float] = (-1.5, 0.25)

@@ -308,16 +308,27 @@ class MorphologicalDogBRLWrapper(gym.Env):
         return np.clip(noisy_obs, -100.0, 100.0).astype(np.float32)
 
     def get_limb_kinematics(self) -> np.ndarray:
-        """Computes 20D current-geometry limb kinematics for 4 legs."""
+        """Computes 27D current-geometry & dynamic limb kinematics for 4 legs."""
         torso_xpos = self.data.xpos[self.torso_body_id]
         torso_xmat = self.data.xmat[self.torso_body_id].reshape(3, 3)
         legs = ["fr", "fl", "rr", "rl"]
         ref_ankle_len = 0.4 * math.sqrt(2.0)
+        qvel = self.data.qvel.ravel()
+        foot_forces = self._get_foot_forces()
         k_list = []
         tip_z_list = []
-        for l in legs:
+        extra_tail_list = []
+        for leg_idx, l in enumerate(legs):
             a_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, f"{l}_hip")
             f_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, f"{l}_calf")
+            v_base = 6 + 3 * leg_idx
+            qv_hip = float(qvel[v_base + 1]) if v_base + 1 < qvel.size else 0.0
+            qv_ank = float(qvel[v_base + 2]) if v_base + 2 < qvel.size else 0.0
+            qvel_hip_norm = float(math.tanh(qv_hip / 10.0))
+            qvel_ank_norm = float(math.tanh(qv_ank / 10.0))
+            f_norm = float(np.linalg.norm(foot_forces[3 * leg_idx : 3 * leg_idx + 3]))
+            foot_contact = 1.0 if f_norm > 0.01 else 0.0
+
             if a_id >= 0 and f_id >= 0:
                 a_torso = torso_xmat.T @ (self.data.xpos[a_id] - torso_xpos)
                 anchor_fwd = float(a_torso[0])
@@ -346,6 +357,21 @@ class MorphologicalDogBRLWrapper(gym.Env):
                 world_pos_fwd = float(np.clip(float(rel_limb_world[0]) / r_xy, -1.0, 1.0))
                 world_pos_right = float(np.clip(-float(rel_limb_world[1]) / r_xy, -1.0, 1.0))
 
+                hip_j_id = int(self.model.body_jntadr[a_id]) if int(self.model.body_jntnum[a_id]) > 0 else -1
+                ank_j_id = int(self.model.body_jntadr[f_id]) if int(self.model.body_jntnum[f_id]) > 0 else -1
+                if hip_j_id >= 0:
+                    j_hip_w = np.cross(self.data.xaxis[hip_j_id], tip_world - self.data.xanchor[hip_j_id]) / ref_ankle_len
+                    hip_jac_fwd = float(np.clip(j_hip_w[0], -2.5, 2.5))
+                    hip_jac_right = float(np.clip(-j_hip_w[1], -2.5, 2.5))
+                else:
+                    hip_jac_fwd, hip_jac_right = 0.0, 0.0
+                if ank_j_id >= 0:
+                    j_ank_w = np.cross(self.data.xaxis[ank_j_id], tip_world - self.data.xanchor[ank_j_id]) / ref_ankle_len
+                    ankle_jac_fwd = float(np.clip(j_ank_w[0], -2.5, 2.5))
+                    ankle_jac_up = float(np.clip(j_ank_w[2], -2.5, 2.5))
+                else:
+                    ankle_jac_fwd, ankle_jac_up = 0.0, -0.5
+
                 k_list.append(
                     [
                         anchor_fwd,
@@ -367,6 +393,17 @@ class MorphologicalDogBRLWrapper(gym.Env):
                         0.0,
                         0.0,
                         0.0,
+                    ]
+                )
+                extra_tail_list.append(
+                    [
+                        qvel_hip_norm,
+                        qvel_ank_norm,
+                        foot_contact,
+                        hip_jac_fwd,
+                        hip_jac_right,
+                        ankle_jac_fwd,
+                        ankle_jac_up,
                     ]
                 )
             else:
@@ -394,9 +431,13 @@ class MorphologicalDogBRLWrapper(gym.Env):
                         0.0,
                     ]
                 )
+                extra_tail_list.append(
+                    [qvel_hip_norm, qvel_ank_norm, foot_contact, 0.0, 0.0, 0.0, -0.5]
+                )
         min_tip_z = min(tip_z_list) if tip_z_list else 0.0
         for idx, row in enumerate(k_list):
             row.append(max(0.0, float((tip_z_list[idx] - min_tip_z) / ref_ankle_len)))
+            row.extend(extra_tail_list[idx])
         return np.array(k_list, dtype=np.float32)
 
     def reset(

@@ -199,6 +199,7 @@ class ModelRepresentationTrainer(nn.Module):
         peak_entropy_floor_ratio: float = 0.70,
         lambda_peak_sep: float = 0.25,
         min_peak_separation: float = 0.40,
+        mcts_joint_commands: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """Computes K-step unrolled total loss with SimSiam representation consistency.
 
@@ -215,7 +216,13 @@ class ModelRepresentationTrainer(nn.Module):
 
         # Encode step k = 0 with online backbone so gradients flow into representation
         hist_0 = history[:, 0, :] if (history is not None and history.dim() == 3) else history
-        z_hat = backbone(obs_seq[:, 0], context=context, history=hist_0)
+        if limb_kinematics is None:
+            kin_0 = None
+        elif limb_kinematics.dim() == 4:
+            kin_0 = limb_kinematics[:, 0]
+        else:
+            kin_0 = limb_kinematics
+        z_hat = backbone(obs_seq[:, 0], context=context, history=hist_0, limb_kinematics=kin_0)
         prev_cum_0 = backbone.compute_prev_cumulative(
             context, hist_0, alpha=self.latent_ema_decay
         )
@@ -244,8 +251,27 @@ class ModelRepresentationTrainer(nn.Module):
                             .expand(bsz, unroll_k, -1)
                             .reshape(bsz * unroll_k, -1)
                         )
+                flat_kin_targ = None
+                if limb_kinematics is not None:
+                    if limb_kinematics.dim() == 4:
+                        flat_kin_targ = limb_kinematics[:, 1 : 1 + unroll_k].reshape(
+                            bsz * unroll_k, limb_kinematics.size(2), limb_kinematics.size(3)
+                        )
+                    elif limb_kinematics.dim() == 3:
+                        flat_kin_targ = (
+                            limb_kinematics.unsqueeze(1)
+                            .expand(bsz, unroll_k, limb_kinematics.size(1), limb_kinematics.size(2))
+                            .reshape(bsz * unroll_k, limb_kinematics.size(1), limb_kinematics.size(2))
+                        )
+                    elif limb_kinematics.dim() == 2:
+                        flat_kin_targ = limb_kinematics.unsqueeze(0).expand(
+                            bsz * unroll_k, limb_kinematics.size(0), limb_kinematics.size(1)
+                        )
                 z_target_seq = targ_bb(
-                    flat_obs_targ, context=flat_ctx_targ, history=flat_hist_targ
+                    flat_obs_targ,
+                    context=flat_ctx_targ,
+                    history=flat_hist_targ,
+                    limb_kinematics=flat_kin_targ,
                 ).view(bsz, unroll_k, -1)
 
         # Active action dimension scaling for pre-tanh log-prob (avoids negative Jacobian offset)
@@ -313,10 +339,19 @@ class ModelRepresentationTrainer(nn.Module):
         samples_flat = mcts_policy_samples[:, :n_steps].reshape(
             bsz * n_steps, mcts_policy_samples.size(2), mcts_policy_samples.size(3)
         )
+        jcmd_flat: Optional[torch.Tensor] = None
+        if mcts_joint_commands is not None and mcts_joint_commands.dim() == 6:
+            jcmd_flat = mcts_joint_commands[:, :n_steps].reshape(
+                bsz * n_steps,
+                mcts_joint_commands.size(2),
+                mcts_joint_commands.size(3),
+                mcts_joint_commands.size(4),
+                mcts_joint_commands.size(5),
+            )
         weights_seq = mcts_policy_weights[:, :n_steps]
 
-        # Off-policy Actor-Critic Q-advantage weighting for offline ("disciple") steps
-        # where MCTS tree search was not run by the learning agent (all K_act candidate rows hold a_beh).
+        # Off-policy Actor-Critic Q-advantage weighting for offline ("disciple") or skipped-MCTS steps
+        # where MCTS tree search was not run (all K_act candidate rows hold a_beh).
         k_act_cand = samples_flat.size(1)
         if k_act_cand >= 2:
             cand_spread = (
@@ -324,6 +359,13 @@ class ModelRepresentationTrainer(nn.Module):
                 .abs()
                 .amax(dim=(-2, -1))
             )
+            if jcmd_flat is not None:
+                jcmd_spread = (
+                    (jcmd_flat[:, 1:] - jcmd_flat[:, :1])
+                    .abs()
+                    .amax(dim=(-4, -3, -2, -1))
+                )
+                cand_spread = torch.maximum(cand_spread, jcmd_spread)
             is_offline_flat = cand_spread <= 1e-6
             if bool(is_offline_flat.any()):
                 with torch.no_grad():
@@ -352,6 +394,39 @@ class ModelRepresentationTrainer(nn.Module):
                     if a_own.dim() == 2:
                         a_own = a_own.unsqueeze(1)
                     cand_actions = torch.cat([a_beh, a_own], dim=1)  # (M, K_act, N)
+
+                    if jcmd_flat is not None and actor_head.last_sampled_joint_commands is not None:
+                        own_a_c, own_t_c, own_s_c = actor_head.last_sampled_joint_commands
+                        if own_a_c.dim() == 3:
+                            own_a_c = own_a_c.unsqueeze(0)
+                            own_t_c = own_t_c.unsqueeze(0)
+                            own_s_c = own_s_c.unsqueeze(0)
+                        jcmd_own = torch.stack([own_a_c, own_t_c, own_s_c], dim=-1)
+                        if jcmd_own.dim() == 4:
+                            jcmd_own = jcmd_own.unsqueeze(1)
+                        l_buf = jcmd_flat.size(2)
+                        j_buf = jcmd_flat.size(3)
+                        if jcmd_own.size(2) < l_buf:
+                            pad_l = torch.zeros(
+                                m_off, k_act_cand - 1, l_buf - jcmd_own.size(2), jcmd_own.size(3), 3,
+                                device=jcmd_own.device, dtype=jcmd_own.dtype,
+                            )
+                            pad_l[..., 1] = 0.5
+                            jcmd_own = torch.cat([jcmd_own, pad_l], dim=2)
+                        else:
+                            jcmd_own = jcmd_own[:, :, :l_buf]
+                        if jcmd_own.size(3) < j_buf:
+                            pad_j = torch.zeros(
+                                m_off, k_act_cand - 1, l_buf, j_buf - jcmd_own.size(3), 3,
+                                device=jcmd_own.device, dtype=jcmd_own.dtype,
+                            )
+                            pad_j[..., 1] = 0.5
+                            jcmd_own = torch.cat([jcmd_own, pad_j], dim=3)
+                        else:
+                            jcmd_own = jcmd_own[:, :, :, :j_buf]
+                        jcmd_beh = jcmd_flat[off_idx, 0:1]
+                        jcmd_flat = jcmd_flat.clone()
+                        jcmd_flat[off_idx] = torch.cat([jcmd_beh, jcmd_own], dim=1)
 
                     z_off_exp = (
                         z_off.unsqueeze(1)
@@ -397,6 +472,7 @@ class ModelRepresentationTrainer(nn.Module):
                 action_mask=mask_flat,
                 limb_kinematics=kin_flat,
                 return_mu=True,
+                joint_commands=jcmd_flat,
             )
         )
         log_probs_seq = log_probs_flat.view(bsz, n_steps, -1)

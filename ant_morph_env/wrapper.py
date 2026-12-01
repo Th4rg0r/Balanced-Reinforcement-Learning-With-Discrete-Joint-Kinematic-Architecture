@@ -423,20 +423,24 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         return np.clip(noisy_obs, -100.0, 100.0).astype(np.float32)
 
     def get_limb_kinematics(self) -> np.ndarray:
-        """Computes 20D current-geometry limb kinematics per leg (ignoring default mount stick).
+        """Computes 27D current-geometry & dynamic limb kinematics per leg (ignoring default mount stick).
 
         Columns per leg:
-        0..2:  [anchor_fwd, anchor_right, anchor_up] torso-relative 3D anchor (+fwd=front, +right=right, +up=up)
-        3..4:  [limb_torso_yaw, limb_torso_pitch] 1st segment (upper limb) torso-relative current angles in [-1, 1]
-        5..6:  [ankle_torso_yaw, ankle_torso_pitch] 2nd segment (ankle) torso-relative current angles in [-1, 1]
-        7..8:  [limb_world_yaw, limb_world_pitch] 1st segment (upper limb) world-relative current angles in [-1, 1]
-        9..10: [ankle_world_yaw, ankle_world_pitch] 2nd segment (ankle) world-relative current angles in [-1, 1]
+        0..2:   [anchor_fwd, anchor_right, anchor_up] torso-relative 3D anchor (+fwd=front, +right=right, +up=up)
+        3..4:   [limb_torso_yaw, limb_torso_pitch] 1st segment (upper limb) torso-relative current angles in [-1, 1]
+        5..6:   [ankle_torso_yaw, ankle_torso_pitch] 2nd segment (ankle) torso-relative current angles in [-1, 1]
+        7..8:   [limb_world_yaw, limb_world_pitch] 1st segment (upper limb) world-relative current angles in [-1, 1]
+        9..10:  [ankle_world_yaw, ankle_world_pitch] 2nd segment (ankle) world-relative current angles in [-1, 1]
         11..12: [limb_length, ankle_length] physical lengths of 1st segment (limb) and 2nd segment (ankle) in meters
         13..14: [world_pos_fwd, world_pos_right] horizontal limb position relative to torso center & world forward in [-1, 1]
-        15..16: [cmd_hip_norm, cmd_ankle_norm] equivalent 2nd-network command angles in [-1, 1] to hold current position
+        15..16: [cmd_hip_norm, cmd_ankle_norm] equivalent 2nd-network command angles in [-1, 1] across [r_min, r_max]
         17..18: [range_hip_norm, range_ankle_norm] current joint angles normalized to [-1, 1] across [r_min, r_max]
         19:     [tip_height_norm] vertical (+z) distance from lowest limb ankle tip horizontal plane to this limb's ankle tip,
-                normalized by standard Ant 2nd-segment ankle length (0.4 * sqrt(2) m); lowest tip is always 0.0.
+                normalized by standard Ant 2nd-segment ankle length (0.4 * sqrt(2) m); lowest tip is always 0.0
+        20..21: [qvel_hip_norm, qvel_ankle_norm] normalized hinge angular velocities tanh(qvel / 10.0) in (-1, 1)
+        22:     [foot_contact] 1.0 when foot geom has active ground/terrain contact, else 0.0
+        23..24: [hip_jac_fwd, hip_jac_right] world-frame foot-tip tangent per +rad of hip (+X fwd, -Y right) / L_std_ankle
+        25..26: [ankle_jac_fwd, ankle_jac_up] world-frame foot-tip tangent per +rad of ankle (+X fwd, +Z up) / L_std_ankle
         """
         model = self.mj_model
         data = self.mj_data
@@ -447,18 +451,37 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         torso_xmat = data.xmat[torso_id].reshape(3, 3)
         joint_ranges = self.get_joint_ranges_rad()
         qpos = data.qpos.ravel()
+        qvel = data.qvel.ravel()
+
+        contacted_bodies: set[int] = set()
+        ncon = int(data.ncon)
+        for c_idx in range(ncon):
+            con = data.contact[c_idx]
+            b1 = int(model.geom_bodyid[int(con.geom1)])
+            b2 = int(model.geom_bodyid[int(con.geom2)])
+            if b1 == 0 and b2 > 0:
+                contacted_bodies.add(b2)
+            elif b2 == 0 and b1 > 0:
+                contacted_bodies.add(b1)
 
         k_list = []
         tip_z_list = []
+        extra_tail_list = []
         for i in range(1, self.current_num_legs + 1):
             a_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"aux_{i}")
             f_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"foot_{i}")
-            q_idx = 7 + 2 * (i - 1)
-            if q_idx + 1 < qpos.size:
-                q_hip = float(qpos[q_idx])
-                q_ankle = float(qpos[q_idx + 1])
-            else:
-                q_hip, q_ankle = 0.0, math.radians(50.0)
+            hip_j_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"hip_{i}")
+            ank_j_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"ankle_{i}")
+
+            q_idx = int(model.jnt_qposadr[hip_j_id]) if hip_j_id >= 0 else (7 + 2 * (i - 1))
+            qa_idx = int(model.jnt_qposadr[ank_j_id]) if ank_j_id >= 0 else (q_idx + 1)
+            v_idx = int(model.jnt_dofadr[hip_j_id]) if hip_j_id >= 0 else (6 + 2 * (i - 1))
+            va_idx = int(model.jnt_dofadr[ank_j_id]) if ank_j_id >= 0 else (v_idx + 1)
+
+            q_hip = float(qpos[q_idx]) if q_idx < qpos.size else 0.0
+            q_ankle = float(qpos[qa_idx]) if qa_idx < qpos.size else math.radians(50.0)
+            qv_hip = float(qvel[v_idx]) if v_idx < qvel.size else 0.0
+            qv_ankle = float(qvel[va_idx]) if va_idx < qvel.size else 0.0
 
             r_hip_min, r_hip_max = float(joint_ranges[i - 1, 0, 0]), float(joint_ranges[i - 1, 0, 1])
             r_ank_min, r_ank_max = float(joint_ranges[i - 1, 1, 0]), float(joint_ranges[i - 1, 1, 1])
@@ -467,10 +490,14 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
             half_hip = max(0.5 * (r_hip_max - r_hip_min), 1e-6)
             half_ank = max(0.5 * (r_ank_max - r_ank_min), 1e-6)
 
-            cmd_hip_norm = float(np.clip((q_hip - mid_hip) / (0.5 * math.pi), -1.0, 1.0))
-            cmd_ankle_norm = float(np.clip((q_ankle - mid_ank) / (0.5 * math.pi), -1.0, 1.0))
             range_hip_norm = float(np.clip((q_hip - mid_hip) / half_hip, -1.0, 1.0))
             range_ankle_norm = float(np.clip((q_ankle - mid_ank) / half_ank, -1.0, 1.0))
+            cmd_hip_norm = range_hip_norm
+            cmd_ankle_norm = range_ankle_norm
+
+            qvel_hip_norm = float(math.tanh(qv_hip / 10.0))
+            qvel_ankle_norm = float(math.tanh(qv_ankle / 10.0))
+            foot_contact = 1.0 if (f_id >= 0 and f_id in contacted_bodies) else 0.0
 
             if a_id >= 0 and f_id >= 0:
                 a_torso = torso_xmat.T @ (data.xpos[a_id] - torso_xpos)
@@ -501,6 +528,28 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
                 world_pos_fwd = float(np.clip(float(rel_limb_world[0]) / r_xy, -1.0, 1.0))
                 world_pos_right = float(np.clip(-float(rel_limb_world[1]) / r_xy, -1.0, 1.0))
 
+                if hip_j_id >= 0:
+                    j_hip_w = (
+                        np.cross(data.xaxis[hip_j_id], tip_world - data.xanchor[hip_j_id])
+                        / STANDARD_ANT_ANKLE_LENGTH
+                    )
+                    hip_jac_fwd = float(np.clip(j_hip_w[0], -2.5, 2.5))
+                    hip_jac_right = float(np.clip(-j_hip_w[1], -2.5, 2.5))
+                else:
+                    hip_jac_fwd = float(np.clip(-world_pos_right, -2.5, 2.5))
+                    hip_jac_right = float(np.clip(world_pos_fwd, -2.5, 2.5))
+
+                if ank_j_id >= 0:
+                    j_ank_w = (
+                        np.cross(data.xaxis[ank_j_id], tip_world - data.xanchor[ank_j_id])
+                        / STANDARD_ANT_ANKLE_LENGTH
+                    )
+                    ankle_jac_fwd = float(np.clip(j_ank_w[0], -2.5, 2.5))
+                    ankle_jac_up = float(np.clip(j_ank_w[2], -2.5, 2.5))
+                else:
+                    ankle_jac_fwd = 0.0
+                    ankle_jac_up = -1.0
+
                 k_list.append(
                     [
                         anchor_fwd,
@@ -522,6 +571,17 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
                         cmd_ankle_norm,
                         range_hip_norm,
                         range_ankle_norm,
+                    ]
+                )
+                extra_tail_list.append(
+                    [
+                        qvel_hip_norm,
+                        qvel_ankle_norm,
+                        foot_contact,
+                        hip_jac_fwd,
+                        hip_jac_right,
+                        ankle_jac_fwd,
+                        ankle_jac_up,
                     ]
                 )
             else:
@@ -553,6 +613,17 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
                         range_ankle_norm,
                     ]
                 )
+                extra_tail_list.append(
+                    [
+                        qvel_hip_norm,
+                        qvel_ankle_norm,
+                        foot_contact,
+                        -s_a,
+                        c_a,
+                        -0.5 * c_a,
+                        -0.7,
+                    ]
+                )
 
         min_tip_z = min(tip_z_list) if tip_z_list else 0.0
         for idx, row in enumerate(k_list):
@@ -560,6 +631,7 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
                 0.0, float((tip_z_list[idx] - min_tip_z) / STANDARD_ANT_ANKLE_LENGTH)
             )
             row.append(tip_height_norm)
+            row.extend(extra_tail_list[idx])
         return np.array(k_list, dtype=np.float32)
 
     def get_joint_ranges_rad(self) -> np.ndarray:

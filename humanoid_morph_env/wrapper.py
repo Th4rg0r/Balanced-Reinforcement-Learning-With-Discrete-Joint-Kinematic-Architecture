@@ -213,7 +213,7 @@ class MorphologicalHumanoidBRLWrapper(gym.Wrapper):
         mujoco.mj_setConst(model, data)
 
     def get_limb_kinematics(self) -> np.ndarray:
-        """Computes 20D current-geometry limb kinematics for waist, legs, and arms."""
+        """Computes 27D current-geometry & dynamic limb kinematics for waist, legs, and arms."""
         model = self.mj_model
         data = self.mj_data
         torso_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "torso")
@@ -221,6 +221,18 @@ class MorphologicalHumanoidBRLWrapper(gym.Wrapper):
             torso_id = 1
         torso_xpos = data.xpos[torso_id]
         torso_xmat = data.xmat[torso_id].reshape(3, 3)
+        qvel = data.qvel.ravel()
+
+        contacted_bodies: set[int] = set()
+        ncon = int(data.ncon)
+        for c_idx in range(ncon):
+            con = data.contact[c_idx]
+            b1 = int(model.geom_bodyid[int(con.geom1)])
+            b2 = int(model.geom_bodyid[int(con.geom2)])
+            if b1 == 0 and b2 > 0:
+                contacted_bodies.add(b2)
+            elif b2 == 0 and b1 > 0:
+                contacted_bodies.add(b1)
 
         specs = [
             ("waist", None, None),
@@ -232,6 +244,7 @@ class MorphologicalHumanoidBRLWrapper(gym.Wrapper):
         ref_ankle_len = 0.4 * math.sqrt(2.0)
         k_list = []
         tip_z_list = []
+        extra_tail_list = []
         for name, a_name, d_name in specs:
             if a_name is None:
                 t_fwd = torso_xmat[:, 0]
@@ -260,6 +273,7 @@ class MorphologicalHumanoidBRLWrapper(gym.Wrapper):
                         0.0,
                     ]
                 )
+                extra_tail_list.append([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
             else:
                 a_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, a_name)
                 d_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, d_name)
@@ -291,6 +305,27 @@ class MorphologicalHumanoidBRLWrapper(gym.Wrapper):
                     world_pos_fwd = float(np.clip(float(rel_limb_world[0]) / r_xy, -1.0, 1.0))
                     world_pos_right = float(np.clip(-float(rel_limb_world[1]) / r_xy, -1.0, 1.0))
 
+                    j_a = int(model.body_jntadr[a_id]) if int(model.body_jntnum[a_id]) > 0 else -1
+                    j_d = int(model.body_jntadr[d_id]) if int(model.body_jntnum[d_id]) > 0 else -1
+                    qv_a = float(qvel[int(model.jnt_dofadr[j_a])]) if (j_a >= 0 and int(model.jnt_dofadr[j_a]) < qvel.size) else 0.0
+                    qv_d = float(qvel[int(model.jnt_dofadr[j_d])]) if (j_d >= 0 and int(model.jnt_dofadr[j_d]) < qvel.size) else 0.0
+                    qvel_a_norm = float(math.tanh(qv_a / 10.0))
+                    qvel_d_norm = float(math.tanh(qv_d / 10.0))
+                    foot_contact = 1.0 if (d_id in contacted_bodies) else 0.0
+
+                    if j_a >= 0:
+                        ja_w = np.cross(data.xaxis[j_a], tip_world - data.xanchor[j_a]) / ref_ankle_len
+                        hip_jac_fwd = float(np.clip(ja_w[0], -2.5, 2.5))
+                        hip_jac_right = float(np.clip(-ja_w[1], -2.5, 2.5))
+                    else:
+                        hip_jac_fwd, hip_jac_right = 0.0, 0.0
+                    if j_d >= 0:
+                        jd_w = np.cross(data.xaxis[j_d], tip_world - data.xanchor[j_d]) / ref_ankle_len
+                        ank_jac_fwd = float(np.clip(jd_w[0], -2.5, 2.5))
+                        ank_jac_up = float(np.clip(jd_w[2], -2.5, 2.5))
+                    else:
+                        ank_jac_fwd, ank_jac_up = 0.0, 0.0
+
                     k_list.append(
                         [
                             anchor_fwd,
@@ -314,12 +349,25 @@ class MorphologicalHumanoidBRLWrapper(gym.Wrapper):
                             0.0,
                         ]
                     )
+                    extra_tail_list.append(
+                        [
+                            qvel_a_norm,
+                            qvel_d_norm,
+                            foot_contact,
+                            hip_jac_fwd,
+                            hip_jac_right,
+                            ank_jac_fwd,
+                            ank_jac_up,
+                        ]
+                    )
                 else:
                     tip_z_list.append(0.0)
                     k_list.append([0.0] * 19)
+                    extra_tail_list.append([0.0] * 7)
         min_tip_z = min(tip_z_list) if tip_z_list else 0.0
         for idx, row in enumerate(k_list):
             row.append(max(0.0, float((tip_z_list[idx] - min_tip_z) / ref_ankle_len)))
+            row.extend(extra_tail_list[idx])
         return np.array(k_list, dtype=np.float32)
 
     def _add_sensor_noise(self, obs: np.ndarray) -> np.ndarray:

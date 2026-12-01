@@ -108,6 +108,7 @@ def evaluate_benchmark_suite(
             tweak_vector=info.get("perceived_tweak_vector", spec["tweak"]),
             action_mask=morph_mask,
             limb_kinematics=info.get("limb_kinematics"),
+            joint_ranges_rad=info.get("joint_ranges_rad"),
         )
 
         ep_return = 0.0
@@ -115,7 +116,7 @@ def evaluate_benchmark_suite(
         last_info = info
         while steps < max_steps:
             action = agent.select_action(
-                obs, deterministic=False, limb_kinematics=last_info.get("limb_kinematics")
+                obs, deterministic=True, limb_kinematics=last_info.get("limb_kinematics")
             )
             obs, reward, terminated, truncated, last_info = env.step(action)
             if getattr(env, "pure_velocity_reward_mode", False) and "pure_vel_reward" in last_info:

@@ -30,6 +30,7 @@ class EpisodeTrajectory:
     mcts_values: List[float] = field(default_factory=list)
     mcts_policy_samples: List[np.ndarray] = field(default_factory=list)
     mcts_policy_weights: List[np.ndarray] = field(default_factory=list)
+    mcts_joint_commands: List[Optional[np.ndarray]] = field(default_factory=list)
     context: np.ndarray = field(
         default_factory=lambda: np.zeros(18, dtype=np.float32)
     )
@@ -125,20 +126,11 @@ class TrajectoryReplayBuffer:
         return value_target
 
     def sample_unroll_batch(
-        self, batch_size: int, device: torch.device
-    ) -> Tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        Optional[torch.Tensor],
-        List[Tuple[EpisodeTrajectory, int]],
-    ]:
+        self,
+        batch_size: int,
+        device: torch.device,
+        return_joint_commands: bool = False,
+    ) -> Tuple[Any, ...]:
         """Samples a batch of K-step unroll windows from stored trajectories."""
         valid_trajs = [t for t in self.trajectories if len(t) >= 1]
         if not valid_trajs:
@@ -158,6 +150,11 @@ class TrajectoryReplayBuffer:
         kin_feat_dim: Optional[int] = None
         max_limbs_batch = 0
         kin_valid = True
+        jcmd_seqs: List[List[np.ndarray]] = []
+        jcmd_k_cand: Optional[int] = None
+        jcmd_n_j: Optional[int] = None
+        max_jcmd_limbs = 0
+        jcmd_valid = True
         refs: List[Tuple[EpisodeTrajectory, int]] = []
 
         traj_indices = np.random.randint(0, len(valid_trajs), size=batch_size)
@@ -175,6 +172,7 @@ class TrajectoryReplayBuffer:
             w_seq = []
             hist_seq = []
             kin_seq: List[np.ndarray] = []
+            jcmd_seq: List[np.ndarray] = []
 
             for k in range(K + 1):
                 step = min(start + k, T - 1)
@@ -212,6 +210,26 @@ class TrajectoryReplayBuffer:
                         max_limbs_batch = max(max_limbs_batch, int(arr_k.shape[0]))
                         kin_seq.append(arr_k)
 
+                step_jcmd = (
+                    traj.mcts_joint_commands[step]
+                    if step < len(traj.mcts_joint_commands)
+                    else None
+                )
+                if step_jcmd is None:
+                    jcmd_valid = False
+                else:
+                    arr_jc = np.asarray(step_jcmd, dtype=np.float32)
+                    if arr_jc.ndim != 4 or arr_jc.shape[-1] != 3:
+                        jcmd_valid = False
+                    else:
+                        if jcmd_k_cand is None:
+                            jcmd_k_cand = int(arr_jc.shape[0])
+                            jcmd_n_j = int(arr_jc.shape[2])
+                        elif int(arr_jc.shape[0]) != jcmd_k_cand or int(arr_jc.shape[2]) != jcmd_n_j:
+                            jcmd_valid = False
+                        max_jcmd_limbs = max(max_jcmd_limbs, int(arr_jc.shape[1]))
+                        jcmd_seq.append(arr_jc)
+
                 if k < K:
                     if start + k < T:
                         act_seq.append(traj.actions[start + k])
@@ -231,6 +249,8 @@ class TrajectoryReplayBuffer:
             hist_batch.append(np.stack(hist_seq, axis=0))
             if kin_valid:
                 kin_seqs.append(kin_seq)
+            if jcmd_valid:
+                jcmd_seqs.append(jcmd_seq)
 
         kin_tensor: Optional[torch.Tensor] = None
         if (
@@ -252,7 +272,32 @@ class TrajectoryReplayBuffer:
                 np.stack(kin_batch), dtype=torch.float32, device=device
             )
 
-        return (
+        jcmd_tensor: Optional[torch.Tensor] = None
+        if (
+            jcmd_valid
+            and len(jcmd_seqs) == len(traj_indices)
+            and max_jcmd_limbs > 0
+            and jcmd_k_cand is not None
+            and jcmd_n_j is not None
+        ):
+            jcmd_batch = []
+            for seq in jcmd_seqs:
+                padded_jc = []
+                for arr_jc in seq:
+                    if arr_jc.shape[1] < max_jcmd_limbs:
+                        pad_l = max_jcmd_limbs - arr_jc.shape[1]
+                        pad_arr = np.zeros(
+                            (arr_jc.shape[0], pad_l, arr_jc.shape[2], 3), dtype=np.float32
+                        )
+                        pad_arr[..., 1] = 0.5
+                        arr_jc = np.concatenate([arr_jc, pad_arr], axis=1)
+                    padded_jc.append(arr_jc)
+                jcmd_batch.append(np.stack(padded_jc, axis=0))
+            jcmd_tensor = torch.as_tensor(
+                np.stack(jcmd_batch), dtype=torch.float32, device=device
+            )
+
+        base_out = (
             torch.as_tensor(np.stack(obs_batch), dtype=torch.float32, device=device),
             torch.as_tensor(np.stack(act_batch), dtype=torch.float32, device=device),
             torch.as_tensor(np.stack(rew_batch), dtype=torch.float32, device=device),
@@ -269,6 +314,9 @@ class TrajectoryReplayBuffer:
             kin_tensor,
             refs,
         )
+        if return_joint_commands:
+            return (*base_out, jcmd_tensor)
+        return base_out
 
 
 class LatentActionMCTSAgent(AbstractBRLSolverAgent):
@@ -308,6 +356,8 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             joint_ready_mode=use_joint_ready,
             num_angle_peaks=int(getattr(self.cfg, "num_angle_peaks", 2)),
             num_torque_peaks=int(getattr(self.cfg, "num_torque_peaks", self.cfg.num_peaks)),
+            servo_kp_deg=float(getattr(self.cfg, "servo_kp_deg", 15.0)),
+            servo_kd=float(getattr(self.cfg, "servo_kd", 0.02)),
         ).to(self.device)
 
         self.critic_head = SupportCriticHead(
@@ -389,6 +439,8 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             limb_kinematics=None,
         )
         self._last_mcts_info: Optional[Tuple[np.ndarray, np.ndarray, float]] = None
+        self._last_mcts_joint_commands: Optional[np.ndarray] = None
+        self.last_executed_joint_command: Optional[np.ndarray] = None
         self._last_limb_kinematics: Optional[np.ndarray] = None
         self._latent_noise_unit: Optional[torch.Tensor] = None
         self._committed_peak: Optional[int] = None
@@ -548,15 +600,55 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             self.actor_head.set_active_joint_ready_context()
 
     def _extract_current_joint_angles_rad(
-        self, obs_aligned: np.ndarray, n_limbs: int
+        self,
+        obs_aligned: np.ndarray,
+        n_limbs: int,
+        live_limb_kinematics: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        """Extracts (n_limbs, 2) current [hip, ankle] joint angles in radians from canonical Ant obs."""
+        """Extracts (n_limbs, 2) current [hip, ankle] joint angles in radians uniformly from
+        live `limb_kinematics` (>=19D) when provided, falling back to canonical Ant `obs`.
+        """
         angles = np.zeros((n_limbs, 2), dtype=np.float32)
-        # Canonical Ant obs puts 8 leg angles (4 legs x [hip, ankle]) at indices 5..13
+        if (
+            live_limb_kinematics is not None
+            and np.ndim(live_limb_kinematics) == 2
+            and live_limb_kinematics.shape[1] >= 19
+        ):
+            n_copy = min(n_limbs, int(live_limb_kinematics.shape[0]), int(self._joint_ranges_rad.shape[0]))
+            r_min = self._joint_ranges_rad[:n_copy, :, 0]
+            r_max = self._joint_ranges_rad[:n_copy, :, 1]
+            mid = 0.5 * (r_min + r_max)
+            half = np.maximum(0.5 * (r_max - r_min), 1e-6)
+            angles[:n_copy] = mid + np.clip(live_limb_kinematics[:n_copy, 17:19], -1.0, 1.0) * half
+            return angles
+
         if obs_aligned.shape[0] >= 13:
             n_copy = min(n_limbs, 4)
             angles[:n_copy] = obs_aligned[5 : 5 + 2 * n_copy].reshape(n_copy, 2)
         return angles
+
+    def _extract_current_joint_vels_rad(
+        self,
+        obs_aligned: np.ndarray,
+        n_limbs: int,
+        live_limb_kinematics: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """Extracts (n_limbs, 2) current [hip, ankle] joint angular velocities in rad/s."""
+        qvels = np.zeros((n_limbs, 2), dtype=np.float32)
+        if (
+            live_limb_kinematics is not None
+            and np.ndim(live_limb_kinematics) == 2
+            and live_limb_kinematics.shape[1] >= 22
+        ):
+            n_copy = min(n_limbs, int(live_limb_kinematics.shape[0]))
+            qvn = np.clip(live_limb_kinematics[:n_copy, 20:22], -0.999, 0.999)
+            qvels[:n_copy] = 10.0 * np.arctanh(qvn)
+            return qvels
+
+        if obs_aligned.shape[0] >= 27:
+            n_copy = min(n_limbs, 4)
+            qvels[:n_copy] = obs_aligned[19 : 19 + 2 * n_copy].reshape(n_copy, 2)
+        return qvels
 
     def set_episode_context(
         self,
@@ -656,10 +748,14 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             )
             active_n_limbs = min(active_n_limbs, int(self._max_tracked_limbs))
             cur_angles_rad = self._extract_current_joint_angles_rad(
-                obs_aligned, int(self._max_tracked_limbs)
+                obs_aligned, int(self._max_tracked_limbs), live_limb_kinematics=limb_kinematics
+            )
+            cur_qvels_rad = self._extract_current_joint_vels_rad(
+                obs_aligned, int(self._max_tracked_limbs), live_limb_kinematics=limb_kinematics
             )
             if (
-                active_kin is not None
+                limb_kinematics is None
+                and active_kin is not None
                 and np.ndim(active_kin) == 2
                 and active_kin.shape[1] >= 17
                 and active_n_limbs > 4
@@ -668,15 +764,21 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                     r_min_e = self._joint_ranges_rad[extra_l, :, 0]
                     r_max_e = self._joint_ranges_rad[extra_l, :, 1]
                     mid_e = 0.5 * (r_min_e + r_max_e)
-                    cur_angles_rad[extra_l] = mid_e + active_kin[extra_l, 15:17] * (0.5 * math.pi)
+                    half_e = np.maximum(0.5 * (r_max_e - r_min_e), 1e-6)
+                    if active_kin.shape[1] >= 19:
+                        cur_angles_rad[extra_l] = mid_e + np.clip(active_kin[extra_l, 17:19], -1.0, 1.0) * half_e
+                    else:
+                        cur_angles_rad[extra_l] = mid_e + active_kin[extra_l, 15:17] * half_e
 
             tol_rad = math.radians(float(getattr(self.cfg, "angle_tolerance_deg", 5.0)))
             raw_max_limb_steps = int(getattr(self.cfg, "max_limb_action_steps", 0))
             req_all_ankles = bool(getattr(self.cfg, "joint_ready_require_all_ankles", True))
             prob_drop_thresh = float(getattr(self.cfg, "action_prob_drop_threshold", 0.10))
 
-            # 1) Encode global latent state first so Network 2 can evaluate current kinematics every step
-            z_root = self.backbone(obs_t, context=ctx_t, history=hist_t).squeeze(0)
+            # 1) Encode global latent state (with per-limb tokens) so Network 1 & 2 observe all legs
+            z_root = self.backbone(
+                obs_t, context=ctx_t, history=hist_t, limb_kinematics=kin_t
+            ).squeeze(0)
             ema_decay = float(getattr(self.cfg, "latent_ema_decay", 0.4))
             if len(self.episode_history_deque) == 0:
                 prev_cum_root = None
@@ -828,6 +930,9 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                             dtype=torch.float32,
                             device=self.device,
                         ),
+                        current_qvels_rad=torch.as_tensor(
+                            cur_qvels_rad, dtype=torch.float32, device=self.device
+                        ),
                     )
 
                 n_sim = self.cfg.n_sim_eval if deterministic else self.cfg.n_sim
@@ -928,8 +1033,10 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                 root_value = float(self.critic_head(z_cum_root.unsqueeze(0)).squeeze().item())
                 chosen_action = np.zeros_like(self.current_action_mask, dtype=np.float32)
 
+            root_jcmds: Optional[np.ndarray] = None
             if self.actor_head.joint_ready_mode:
                 if need_mcts and root_node is not None:
+                    root_jcmds = getattr(root_node, "sampled_joint_commands_np", None)
                     chosen_cmd = getattr(root_node, "chosen_joint_command", None)
                     if chosen_cmd is not None and bool(np.any(self._last_resample_mask[:active_n_limbs])):
                         c_angle, c_torque, c_stop = chosen_cmd
@@ -940,8 +1047,9 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                                 r_min = self._joint_ranges_rad[l_idx, :, 0]
                                 r_max = self._joint_ranges_rad[l_idx, :, 1]
                                 mid_rad = 0.5 * (r_min + r_max)
+                                half_rad = np.maximum(0.5 * (r_max - r_min), 1e-6)
                                 self._limb_target_angle_rad[l_idx] = np.clip(
-                                    mid_rad + c_angle[l_idx, :2] * (0.5 * math.pi),
+                                    mid_rad + c_angle[l_idx, :2] * half_rad,
                                     r_min,
                                     r_max,
                                 )
@@ -988,22 +1096,38 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                                     self._limb_prev_torque_log_prob[l_idx] = float(sel_torque_lp[l_idx])
                         self._joint_ready_initialized = True
 
-                # Compute exact per-hinge motor torques from active (angle, positive_torque, stop, ready)
+                # Smooth proportional-damped servoing bounded by torque_mag (holding posture against gravity)
+                servo_kp_rad = max(
+                    math.radians(float(getattr(self.cfg, "servo_kp_deg", 15.0))), 1e-4
+                )
+                servo_kd = float(getattr(self.cfg, "servo_kd", 0.02))
                 motor_out = np.zeros((int(self._max_tracked_limbs), 2), dtype=np.float32)
                 for l_idx in range(active_n_limbs):
                     for j_idx in range(2):
-                        if self._limb_stop_flag[l_idx, j_idx] or self._hinge_ready[l_idx, j_idx]:
+                        if self._limb_stop_flag[l_idx, j_idx]:
                             motor_out[l_idx, j_idx] = 0.0
                         else:
-                            diff_rad = float(self._limb_target_angle_rad[l_idx, j_idx]) - float(
+                            err_rad = float(self._limb_target_angle_rad[l_idx, j_idx]) - float(
                                 cur_angles_rad[l_idx, j_idx]
                             )
-                            sign_dir = 1.0 if diff_rad >= 0.0 else -1.0
+                            if servo_kd > 0.0:
+                                err_rad -= servo_kd * float(cur_qvels_rad[l_idx, j_idx])
+                            drive = float(np.clip(err_rad / servo_kp_rad, -1.0, 1.0))
                             motor_out[l_idx, j_idx] = float(
-                                sign_dir * self._limb_torque_mag[l_idx, j_idx]
+                                drive * self._limb_torque_mag[l_idx, j_idx]
                             )
                     if not self._limb_waiting_stop[l_idx]:
                         self._limb_steps_active[l_idx] += 1
+
+                exec_jcmd = np.stack(
+                    [
+                        self._limb_target_angle_norm[:active_n_limbs],
+                        self._limb_torque_mag[:active_n_limbs],
+                        self._limb_stop_flag[:active_n_limbs].astype(np.float32),
+                    ],
+                    axis=-1,
+                ).astype(np.float32)
+                self.last_executed_joint_command = exec_jcmd.copy()
 
                 flat_motor = motor_out.reshape(-1)
                 if flat_motor.shape[0] < chosen_action.shape[0]:
@@ -1032,6 +1156,9 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                     policy_weights = np.full(
                         cand_rows, 1.0 / float(max(1, cand_rows)), dtype=np.float32
                     )
+                    root_jcmds = np.tile(exec_jcmd[np.newaxis, ...], (cand_rows, 1, 1, 1))
+            else:
+                self.last_executed_joint_command = None
 
             prev_rate = float(self._diagnostics.get("mcts_recalc_rate", 1.0))
             self._diagnostics["mcts_recalc_rate"] = 0.98 * prev_rate + 0.02 * (
@@ -1039,6 +1166,7 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             )
 
         self._last_mcts_info = (root_samples, policy_weights, root_value)
+        self._last_mcts_joint_commands = root_jcmds
         if len(self.current_trajectory) == 0:
             self._diagnostics["v_s0"] = float(root_value)
 
@@ -1072,13 +1200,6 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                 self.current_context, dtype=torch.float32, device=self.device
             ).unsqueeze(0)
             hist_t = self._get_current_history_tensor()
-            z_t = self.backbone(obs_t, context=ctx_t, history=hist_t).squeeze(0)
-            ema_decay = float(getattr(self.cfg, "latent_ema_decay", 0.4))
-            prev_cum_t = self.backbone.compute_prev_cumulative(
-                ctx_t, hist_t, alpha=ema_decay
-            )
-            prev_cum = prev_cum_t.squeeze(0) if prev_cum_t is not None else None
-            cum_z_t = combine_cumulative_rep(z_t, prev_cum, alpha=ema_decay)
             kin_t = (
                 torch.as_tensor(
                     self.current_limb_kinematics, dtype=torch.float32, device=self.device
@@ -1086,6 +1207,15 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                 if self.current_limb_kinematics is not None
                 else None
             )
+            z_t = self.backbone(
+                obs_t, context=ctx_t, history=hist_t, limb_kinematics=kin_t
+            ).squeeze(0)
+            ema_decay = float(getattr(self.cfg, "latent_ema_decay", 0.4))
+            prev_cum_t = self.backbone.compute_prev_cumulative(
+                ctx_t, hist_t, alpha=ema_decay
+            )
+            prev_cum = prev_cum_t.squeeze(0) if prev_cum_t is not None else None
+            cum_z_t = combine_cumulative_rep(z_t, prev_cum, alpha=ema_decay)
             limb_act_t = self.actor_head.get_limb_action(
                 cum_z_t,
                 anchor=anchor,
@@ -1117,12 +1247,22 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
 
         if self._last_mcts_info is not None:
             root_samples, policy_weights, root_value = self._last_mcts_info
+            step_jcmds = self._last_mcts_joint_commands
         else:
             root_samples = np.tile(act_arr, (self.cfg.k_act, 1))
             policy_weights = np.full(
                 self.cfg.k_act, 1.0 / self.cfg.k_act, dtype=np.float32
             )
             root_value = float(reward)
+            exec_jc_in = info.get("executed_joint_command", None)
+            if exec_jc_in is not None:
+                jc_arr = np.asarray(exec_jc_in, dtype=np.float32)
+                if jc_arr.ndim == 3 and jc_arr.shape[-1] == 3:
+                    step_jcmds = np.tile(jc_arr[np.newaxis, ...], (self.cfg.k_act, 1, 1, 1))
+                else:
+                    step_jcmds = None
+            else:
+                step_jcmds = None
 
         self.current_trajectory.obs.append(obs_aligned)
         self.current_trajectory.actions.append(act_arr)
@@ -1130,6 +1270,9 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
         self.current_trajectory.mcts_values.append(float(root_value))
         self.current_trajectory.mcts_policy_samples.append(root_samples)
         self.current_trajectory.mcts_policy_weights.append(policy_weights)
+        self.current_trajectory.mcts_joint_commands.append(
+            step_jcmds.copy() if step_jcmds is not None else None
+        )
         step_kin = (
             self._last_limb_kinematics
             if self._last_limb_kinematics is not None
@@ -1141,6 +1284,7 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             else None
         )
         self._last_mcts_info = None
+        self._last_mcts_joint_commands = None
         self._last_limb_kinematics = None
         if "joint_ranges_rad" in info and info["joint_ranges_rad"] is not None:
             jr = np.asarray(info["joint_ranges_rad"], dtype=np.float32)
@@ -1213,13 +1357,21 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                     if step_kin is not None
                     else None
                 )
-                z_root = self.backbone(obs_t, context=ctx_t, history=hist_t).squeeze(0)
+                z_root = self.backbone(
+                    obs_t, context=ctx_t, history=hist_t, limb_kinematics=kin_t
+                ).squeeze(0)
                 ema_decay = float(getattr(self.cfg, "latent_ema_decay", 0.4))
                 prev_cum_t = self.backbone.compute_prev_cumulative(
                     ctx_t, hist_t, alpha=ema_decay
                 )
                 prev_cum_root = prev_cum_t.squeeze(0) if prev_cum_t is not None else None
-                _, policy_weights, root_samples, root_value, _ = self.mcts.search(
+                if self.actor_head.joint_ready_mode:
+                    self.actor_head.set_active_joint_ready_context(
+                        joint_ranges_rad=torch.as_tensor(
+                            self._joint_ranges_rad, dtype=torch.float32, device=self.device
+                        )
+                    )
+                _, policy_weights, root_samples, root_value, re_root = self.mcts.search(
                     z_root,
                     deterministic=False,
                     tau_act=self.get_current_tau_act_train(),
@@ -1230,9 +1382,14 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                     prev_cum_state=prev_cum_root,
                     q_advantage_weight=self.get_current_q_advantage_weight(),
                 )
+                if self.actor_head.joint_ready_mode:
+                    self.actor_head.set_active_joint_ready_context()
                 traj.mcts_policy_samples[step] = root_samples
                 traj.mcts_policy_weights[step] = policy_weights
                 traj.mcts_values[step] = float(root_value)
+                re_jcmds = getattr(re_root, "sampled_joint_commands_np", None)
+                if re_jcmds is not None and step < len(traj.mcts_joint_commands):
+                    traj.mcts_joint_commands[step] = re_jcmds
 
     def _target_pairs(self) -> List[Tuple[nn.Module, nn.Module]]:
         """Returns (target_module, online_module) pairs tracked by Polyak EMA."""
@@ -1266,6 +1423,10 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
         step_obs: List[np.ndarray] = []
         step_ctx: List[np.ndarray] = []
         step_hist: List[np.ndarray] = []
+        step_kin_list: List[np.ndarray] = []
+        boot_kin_valid = True
+        boot_kin_dim: Optional[int] = None
+        boot_max_limbs = 0
         unique_boot_keys: Dict[Tuple[int, int], int] = {}
         boot_chains: List[List[int]] = []
         boot_links: List[Tuple[int, int, int, float]] = []
@@ -1312,6 +1473,26 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                                         self.cfg.max_action_dim,
                                     )
                                 )
+                                sk = (
+                                    traj.limb_kinematics_seq[s_idx]
+                                    if s_idx < len(traj.limb_kinematics_seq)
+                                    else traj.limb_kinematics
+                                )
+                                if sk is None:
+                                    sk = traj.limb_kinematics
+                                if sk is None:
+                                    boot_kin_valid = False
+                                else:
+                                    sk_arr = np.asarray(sk, dtype=np.float32)
+                                    if sk_arr.ndim != 2:
+                                        boot_kin_valid = False
+                                    else:
+                                        if boot_kin_dim is None:
+                                            boot_kin_dim = int(sk_arr.shape[1])
+                                        elif int(sk_arr.shape[1]) != boot_kin_dim:
+                                            boot_kin_valid = False
+                                        boot_max_limbs = max(boot_max_limbs, int(sk_arr.shape[0]))
+                                        step_kin_list.append(sk_arr)
                             chain.append(u_idx)
                         boot_chains.append(chain)
                     boot_links.append((b, k, q_idx, discount))
@@ -1327,7 +1508,25 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             hist_t = torch.as_tensor(
                 np.stack(step_hist), dtype=torch.float32, device=self.device
             )
-            z_all = self.target_backbone(obs_t, context=ctx_t, history=hist_t)
+            kin_boot_t: Optional[torch.Tensor] = None
+            if (
+                boot_kin_valid
+                and len(step_kin_list) == len(step_obs)
+                and boot_max_limbs > 0
+                and boot_kin_dim is not None
+            ):
+                padded_boot_kin = [
+                    np.pad(k_a, ((0, boot_max_limbs - k_a.shape[0]), (0, 0)))
+                    if k_a.shape[0] < boot_max_limbs
+                    else k_a
+                    for k_a in step_kin_list
+                ]
+                kin_boot_t = torch.as_tensor(
+                    np.stack(padded_boot_kin), dtype=torch.float32, device=self.device
+                )
+            z_all = self.target_backbone(
+                obs_t, context=ctx_t, history=hist_t, limb_kinematics=kin_boot_t
+            )
 
             max_chain = H + 1
             n_boot = len(boot_chains)
@@ -1396,7 +1595,10 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             hist_batch,
             kin_batch,
             refs,
-        ) = self.replay_buffer.sample_unroll_batch(bsz, self.device)
+            jcmd_batch,
+        ) = self.replay_buffer.sample_unroll_batch(
+            bsz, self.device, return_joint_commands=True
+        )
 
         target_val_seq = self._compute_target_td_values(refs)
         warmup_scale = self.get_critic_warmup_scale()
@@ -1439,6 +1641,7 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             peak_entropy_floor_ratio=eff_peak_floor_ratio,
             lambda_peak_sep=eff_lambda_peak_sep,
             min_peak_separation=eff_min_peak_sep,
+            mcts_joint_commands=jcmd_batch,
         )
         total_loss.backward()
         torch.nn.utils.clip_grad_norm_(
@@ -1473,10 +1676,31 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             "total_transitions_observed": int(self.total_transitions_observed),
         }
 
+    @staticmethod
+    def _load_compatible_backbone_state(
+        backbone_mod: nn.Module, saved_sd: Dict[str, Any]
+    ) -> None:
+        sd = dict(saved_sd)
+        cur_sd = backbone_mod.state_dict()
+        if (
+            "tokenizer.history_pos_embedding" not in sd
+            and "tokenizer.context_pos_embedding" in sd
+        ):
+            sd["tokenizer.history_pos_embedding"] = sd["tokenizer.context_pos_embedding"].clone()
+        w_limb = "tokenizer.limb_proj.0.weight"
+        if w_limb in sd and w_limb in cur_sd and sd[w_limb].shape[1] < cur_sd[w_limb].shape[1]:
+            sd[w_limb] = torch.nn.functional.pad(
+                sd[w_limb], (0, cur_sd[w_limb].shape[1] - sd[w_limb].shape[1])
+            )
+        for k, v in cur_sd.items():
+            if k not in sd or sd[k].shape != v.shape:
+                sd[k] = v
+        backbone_mod.load_state_dict(sd, strict=False)
+
     def load_state_dict(self, state: Dict[str, Any]) -> None:
         """Restores Agent networks and optimizer from a state dictionary."""
         if "backbone" in state:
-            self.backbone.load_state_dict(state["backbone"])
+            self._load_compatible_backbone_state(self.backbone, state["backbone"])
         if "actor_head" in state:
             actor_state = dict(state["actor_head"])
             cur_actor_sd = self.actor_head.state_dict()
@@ -1498,7 +1722,7 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
         if "rep_trainer" in state:
             self.rep_trainer.load_state_dict(state["rep_trainer"])
         if "target_backbone" in state:
-            self.target_backbone.load_state_dict(state["target_backbone"])
+            self._load_compatible_backbone_state(self.target_backbone, state["target_backbone"])
         elif "backbone" in state:
             self.target_backbone.load_state_dict(self.backbone.state_dict())
         if "target_critic_head" in state:
@@ -1543,7 +1767,7 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                                 else:
                                     opt_sd["state"].pop(k, None)
                                     break
-            self.optimizer.load_state_dict(opt_sd)
+                self.optimizer.load_state_dict(opt_sd)
         if "diagnostics" in state:
             self._diagnostics.update(state["diagnostics"])
         if "total_transitions_observed" in state:

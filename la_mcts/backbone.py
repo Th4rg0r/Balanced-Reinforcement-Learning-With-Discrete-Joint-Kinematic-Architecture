@@ -2,10 +2,95 @@
 
 from __future__ import annotations
 
-from typing import Optional
+import math
+from typing import Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+LIMB_GEOM_DIM: int = 43
+
+
+def encode_limb_kinematics(kinematics: torch.Tensor) -> torch.Tensor:
+    """Projects (..., 27) current-geometry & dynamic limb kinematics (or legacy 5D/8D/11D/19D/20D)
+    into a (..., 43) harmonic representation.
+    """
+    d_in = int(kinematics.shape[-1])
+    x = kinematics[..., 0:1]
+    y = kinematics[..., 1:2]
+    z = kinematics[..., 2:3]
+    a3 = kinematics[..., 3:4]
+    a4 = kinematics[..., 4:5]
+
+    # In >=19D current-geometry mode, all 8 angles (indices 3..10) are in [-1, 1] scaled by pi.
+    # In legacy <=11D mode, index 3 (yaw) was in [0, 1] scaled by 2*pi.
+    rad3 = (math.pi * a3) if d_in >= 19 else (2.0 * math.pi * a3)
+    rad4 = math.pi * a4
+
+    if d_in >= 8:
+        a5 = kinematics[..., 5:6]
+        a6 = kinematics[..., 6:7]
+        a7 = kinematics[..., 7:8]
+    else:
+        a5 = torch.zeros_like(x)
+        a6 = torch.zeros_like(x)
+        a7 = torch.zeros_like(x)
+
+    if d_in >= 11:
+        a8 = kinematics[..., 8:9]
+        a9 = kinematics[..., 9:10]
+        a10 = kinematics[..., 10:11]
+    else:
+        a8 = torch.zeros_like(x)
+        a9 = torch.zeros_like(x)
+        a10 = torch.zeros_like(x)
+
+    if d_in >= 27:
+        tail_16d = kinematics[..., 11:27]
+    elif d_in > 11:
+        pad_w = 27 - d_in
+        tail_16d = torch.cat(
+            [
+                kinematics[..., 11:d_in],
+                torch.zeros(
+                    *kinematics.shape[:-1],
+                    pad_w,
+                    dtype=kinematics.dtype,
+                    device=kinematics.device,
+                ),
+            ],
+            dim=-1,
+        )
+    else:
+        tail_16d = torch.zeros(
+            *kinematics.shape[:-1],
+            16,
+            dtype=kinematics.dtype,
+            device=kinematics.device,
+        )
+
+    rad5 = math.pi * a5
+    rad6 = math.pi * a6
+    rad7 = math.pi * a7
+    rad8 = math.pi * a8
+    rad9 = math.pi * a9
+    rad10 = math.pi * a10
+
+    return torch.cat(
+        [
+            x, y, z,
+            a3, torch.cos(rad3), torch.sin(rad3),
+            a4, torch.cos(rad4), torch.sin(rad4),
+            a5, torch.cos(rad5), torch.sin(rad5),
+            a6, torch.cos(rad6), torch.sin(rad6),
+            a7, torch.cos(rad7), torch.sin(rad7),
+            a8, torch.cos(rad8), torch.sin(rad8),
+            a9, torch.cos(rad9), torch.sin(rad9),
+            a10, torch.cos(rad10), torch.sin(rad10),
+            tail_16d,
+        ],
+        dim=-1,
+    )
 
 
 def min_max_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -67,6 +152,14 @@ class SubStateTokenizer(nn.Module):
             nn.Linear(d_model, d_model),
         )
         self.context_pos_embedding = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
+        self.history_pos_embedding = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
+        self.limb_proj = nn.Sequential(
+            nn.Linear(LIMB_GEOM_DIM, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+        self.limb_pos_embedding = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
 
     def _align_obs_dim(self, obs: torch.Tensor) -> torch.Tensor:
         """Pads or truncates the last dimension of obs to match self.obs_dim."""
@@ -128,10 +221,28 @@ class SubStateTokenizer(nn.Module):
             if history.dim() == 3:
                 history = history.reshape(bsz, -1)
             history = self._align_history_dim(history)
-            hist_tok = self.history_adapter(history).unsqueeze(1) + self.context_pos_embedding
+            hist_tok = self.history_adapter(history).unsqueeze(1) + self.history_pos_embedding
             tokens = torch.cat([tokens, hist_tok], dim=1)
 
         return tokens
+
+    def encode_limb_tokens(
+        self, bsz: int, limb_kinematics: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Encodes per-limb kinematics into (B, N_limbs, d_model) tokens and (B, N_limbs) padding mask."""
+        kin = limb_kinematics
+        if kin.dim() == 2:
+            kin = kin.unsqueeze(0).expand(bsz, -1, -1)
+        elif kin.dim() >= 3:
+            kin = kin.reshape(-1, kin.shape[-2], kin.shape[-1])
+            if kin.shape[0] == 1 and bsz > 1:
+                kin = kin.expand(bsz, -1, -1)
+        row_nonzero = kin.abs().sum(dim=-1) > 1e-6
+        sample_has_nonzero = row_nonzero.any(dim=-1, keepdim=True)
+        limb_pad_mask = sample_has_nonzero & (~row_nonzero)
+        geom = encode_limb_kinematics(kin)
+        limb_toks = self.limb_proj(geom) + self.limb_pos_embedding
+        return limb_toks, limb_pad_mask
 
 
 class PreLNMHSABlock(nn.Module):
@@ -208,6 +319,7 @@ class SelfAttentionBackbone(nn.Module):
         context: Optional[torch.Tensor] = None,
         history: Optional[torch.Tensor] = None,
         token_mask: Optional[torch.Tensor] = None,
+        limb_kinematics: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Computes normalized penultimate representation z_t in [0, 1]^(B x d)."""
         squeeze_out = False
@@ -216,13 +328,28 @@ class SelfAttentionBackbone(nn.Module):
             squeeze_out = True
 
         x = self.tokenizer(obs, context=context, history=history)
+        eff_mask = token_mask
+        if limb_kinematics is not None:
+            limb_toks, limb_pad_mask = self.tokenizer.encode_limb_tokens(
+                x.shape[0], limb_kinematics.to(device=obs.device, dtype=obs.dtype)
+            )
+            base_len = x.shape[1]
+            x = torch.cat([x, limb_toks], dim=1)
+            if eff_mask is not None:
+                eff_mask = torch.cat([eff_mask, limb_pad_mask], dim=1)
+            elif bool(limb_pad_mask.any()):
+                base_mask = torch.zeros(
+                    (x.shape[0], base_len), dtype=torch.bool, device=obs.device
+                )
+                eff_mask = torch.cat([base_mask, limb_pad_mask], dim=1)
+
         for block in self.blocks:
-            x = block(x, key_padding_mask=token_mask)
+            x = block(x, key_padding_mask=eff_mask)
 
         x_norm = self.pool_ln(x)
         attn_logits = self.attn_pool_Scorer(x_norm)
-        if token_mask is not None:
-            attn_logits = attn_logits.masked_fill(token_mask.unsqueeze(-1), float("-inf"))
+        if eff_mask is not None:
+            attn_logits = attn_logits.masked_fill(eff_mask.unsqueeze(-1), float("-inf"))
         attn_weights = F.softmax(attn_logits, dim=1)
         pooled = torch.sum(attn_weights * x_norm, dim=1)
 
@@ -239,6 +366,7 @@ class SelfAttentionBackbone(nn.Module):
         context: Optional[torch.Tensor],
         history: Optional[torch.Tensor],
         alpha: float = 0.4,
+        hist_limb_kinematics: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         """Computes prev_cum_rep from past observations in history without mutating episode state."""
         if history is None or alpha <= 0.0:
@@ -274,9 +402,19 @@ class SelfAttentionBackbone(nn.Module):
             ctx_in = context.unsqueeze(0) if context.dim() == 1 else context
             flat_ctx = ctx_in.unsqueeze(1).expand(bsz, hist_len, -1).reshape(bsz * hist_len, -1)
 
-        z_hist = self.forward(flat_obs, context=flat_ctx, history=flat_hist).view(
-            bsz, hist_len, self.latent_dim
-        )
+        flat_kin = None
+        if hist_limb_kinematics is not None:
+            hk = hist_limb_kinematics.to(device=hist_3d.device, dtype=hist_3d.dtype)
+            if hk.dim() == 3:
+                hk = hk.unsqueeze(0)
+            if hk.dim() == 4 and hk.shape[1] == hist_len:
+                if hk.shape[0] == 1 and bsz > 1:
+                    hk = hk.expand(bsz, -1, -1, -1)
+                flat_kin = hk.reshape(bsz * hist_len, hk.shape[2], hk.shape[3])
+
+        z_hist = self.forward(
+            flat_obs, context=flat_ctx, history=flat_hist, limb_kinematics=flat_kin
+        ).view(bsz, hist_len, self.latent_dim)
 
         cum = torch.zeros((bsz, self.latent_dim), device=z_hist.device, dtype=z_hist.dtype)
         has_any = torch.zeros((bsz, 1), dtype=torch.bool, device=z_hist.device)

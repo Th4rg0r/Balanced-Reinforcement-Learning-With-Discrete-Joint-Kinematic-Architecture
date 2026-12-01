@@ -173,11 +173,13 @@ class BRLTrainingOrchestrator:
         )
         perceived_tweak = reset_info.get("perceived_tweak_vector", w_proj)
         limb_kinematics = reset_info.get("limb_kinematics", None)
+        joint_ranges_rad = reset_info.get("joint_ranges_rad", None)
         if hasattr(self.agent, "set_episode_context"):
             self.agent.set_episode_context(
                 tweak_vector=perceived_tweak,
                 action_mask=morph_mask,
                 limb_kinematics=limb_kinematics,
+                joint_ranges_rad=joint_ranges_rad,
             )
         if disciple_orchestrator is not None and hasattr(
             disciple_orchestrator.agent, "set_episode_context"
@@ -186,6 +188,7 @@ class BRLTrainingOrchestrator:
                 tweak_vector=perceived_tweak,
                 action_mask=morph_mask,
                 limb_kinematics=limb_kinematics,
+                joint_ranges_rad=joint_ranges_rad,
             )
 
         # 4. Agent interacts with environment E(w_e)
@@ -203,7 +206,10 @@ class BRLTrainingOrchestrator:
             action = self.agent.select_action(
                 obs, deterministic=False, limb_kinematics=last_info.get("limb_kinematics")
             )
+            exec_jcmd = getattr(self.agent, "last_executed_joint_command", None)
             next_obs, reward, terminated, truncated, info = self.env.step(action)
+            if exec_jcmd is not None:
+                info["executed_joint_command"] = exec_jcmd
             if "exploration_progress" in info and hasattr(self.agent, "set_exploration_progress"):
                 self.agent.set_exploration_progress(float(info["exploration_progress"]))
             elif "reward_blend_alpha" in info and hasattr(self.agent, "set_exploration_progress"):
