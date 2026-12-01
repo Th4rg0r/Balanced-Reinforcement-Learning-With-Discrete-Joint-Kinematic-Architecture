@@ -448,11 +448,19 @@ def render_scenario_video(
         np.ones(getattr(agent.cfg, "max_action_dim", 12), dtype=np.float32),
     )
     if hasattr(agent, "set_episode_context"):
-        agent.set_episode_context(
-            tweak_vector=info.get("perceived_tweak_vector", scenario_spec["tweak"]),
-            action_mask=morph_mask,
-            limb_kinematics=info.get("limb_kinematics"),
-        )
+        try:
+            agent.set_episode_context(
+                tweak_vector=info.get("perceived_tweak_vector", scenario_spec["tweak"]),
+                action_mask=morph_mask,
+                limb_kinematics=info.get("limb_kinematics"),
+                joint_ranges_rad=info.get("joint_ranges_rad"),
+            )
+        except TypeError:
+            agent.set_episode_context(
+                tweak_vector=info.get("perceived_tweak_vector", scenario_spec["tweak"]),
+                action_mask=morph_mask,
+                limb_kinematics=info.get("limb_kinematics"),
+            )
 
     disp_name = scenario_spec.get("display_name", scenario_key)
 

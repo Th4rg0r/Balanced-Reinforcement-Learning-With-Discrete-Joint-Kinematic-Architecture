@@ -47,8 +47,11 @@ class ProceduralAntXMLGenerator:
 
         # Define canonical leg configurations:
         # (leg_idx, dx, dy, ankle_ax, ankle_ay, ankle_range, scale_factor, is_left)
-        # All ankle hinge axes follow the outward-orthogonal right-hand rule (-dy, dx, 0)
-        # with range "30 70" so +action/+angle always flexes the foot downward (-z).
+        # Non-mirrored limb-local joint conventions across ALL legs (left, right, front, back):
+        # - Hip hinge axis is always (0, 0, +1) with range "-30 30" so +command/+angle always
+        #   turns the limb to its own LEFT (top-down counter-clockwise looking outward hip -> foot).
+        # - Ankle hinge axis follows outward-orthogonal (-dy, dx, 0) with range "30 70" so
+        #   +command/+angle always turns the ankle DOWN (-z).
         all_leg_specs = [
             # Leg 1: Front-Left (+x, +y)
             (1, 1.0, 1.0, -1.0, 1.0, "30 70", s_front * s_left, True),

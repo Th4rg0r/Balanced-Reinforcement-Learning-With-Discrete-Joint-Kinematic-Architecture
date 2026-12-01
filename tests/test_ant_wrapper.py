@@ -988,5 +988,97 @@ def test_limb_kinematics_27d_jacobians_velocities_and_contacts() -> None:
         wrapper.close()
 
 
+def test_non_mirrored_limb_local_left_hip_and_down_ankle_commands() -> None:
+    """Verifies across 3/4/5/6 legs and custom leg angles that:
+    1. +hip command (angle_norm=+1) turns EVERY leg (left and right sides alike, non-mirrored)
+       to its own limb-local LEFT (top-down counter-clockwise looking outward from hip to foot).
+    2. +ankle command (angle_norm=+1) turns EVERY leg's ankle DOWN (-z).
+    """
+    import math
+    import mujoco
+    import torch
+    from la_mcts.gmm_heads import MorphologicalLimbHead
+
+    def _foot_tip_world(model: mujoco.MjModel, data: mujoco.MjData, leg_idx_1based: int) -> np.ndarray:
+        f_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"foot_{leg_idx_1based}")
+        v_ankle = 2.0 * (data.xipos[f_id] - data.xpos[f_id])
+        return (data.xpos[f_id] + v_ankle).copy()
+
+    wrapper = MorphologicalAntBRLWrapper(env_id="Ant-v5", use_contact_forces=False)
+    try:
+        configs = [
+            (3, None),
+            (4, None),
+            (5, None),
+            (6, None),
+            (4, (0.35, 1.95, 3.55, 5.15)),
+        ]
+        for num_legs, leg_angles in configs:
+            _, info = wrapper.reset(
+                seed=123,
+                options={"num_legs": num_legs, "leg_angles": leg_angles, "spawn_yaw": 0.0},
+            )
+            j_ranges = torch.as_tensor(info["joint_ranges_rad"], dtype=torch.float32)
+            assert j_ranges.shape == (num_legs, 2, 2)
+
+            # Neutral pose: hip = 0 deg, ankle = 50 deg (midpoint of [30, 70] deg)
+            base_qpos = wrapper._init_qpos.copy()
+            base_qpos[:3] = [0.0, 0.0, 2.0]
+            base_qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+            for l_idx in range(num_legs):
+                base_qpos[7 + 2 * l_idx] = 0.0
+                base_qpos[7 + 2 * l_idx + 1] = math.radians(50.0)
+
+            wrapper.mj_data.qpos[:] = base_qpos
+            wrapper.mj_data.qvel[:] = 0.0
+            mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+
+            cur_angles = torch.zeros((num_legs, 2), dtype=torch.float32)
+            cur_angles[:, 1] = math.radians(50.0)
+
+            # Identical +1.0 "left" hip command & +1.0 "down" ankle command sent to ALL legs
+            cmd_left_down = torch.ones((num_legs, 2), dtype=torch.float32)
+            torques_pos = MorphologicalLimbHead.compute_motor_torques(
+                angle_norm=cmd_left_down,
+                torque_pos=torch.ones((num_legs, 2), dtype=torch.float32),
+                stop_flags=torch.zeros((num_legs, 2), dtype=torch.float32),
+                current_angles_rad=cur_angles,
+                joint_ranges_rad=j_ranges,
+            )
+            # Identical positive command produces identical positive motor drive on every leg (no sign mirroring)
+            assert torch.all(torques_pos > 0.5)
+            assert torch.allclose(torques_pos[:, 0], torques_pos[0, 0].expand(num_legs), atol=1e-5)
+            assert torch.allclose(torques_pos[:, 1], torques_pos[0, 1].expand(num_legs), atol=1e-5)
+
+            for l_idx in range(num_legs):
+                a_id = mujoco.mj_name2id(wrapper.mj_model, mujoco.mjtObj.mjOBJ_BODY, f"aux_{l_idx + 1}")
+                hip_xy = wrapper.mj_data.xpos[a_id][:2].copy()
+                tip_0 = _foot_tip_world(wrapper.mj_model, wrapper.mj_data, l_idx + 1)
+                radial_xy = tip_0[:2] - hip_xy
+                radial_norm = float(np.linalg.norm(radial_xy))
+                assert radial_norm > 0.1
+                u_out = radial_xy / radial_norm
+                # Limb-local LEFT unit vector looking outward from hip -> foot: (-u_out_y, +u_out_x)
+                u_limb_left = np.array([-u_out[1], u_out[0]], dtype=np.float64)
+
+                # 1) Apply +hip delta driven by positive servo torque -> must move strictly limb-local LEFT
+                wrapper.mj_data.qpos[:] = base_qpos
+                wrapper.mj_data.qpos[7 + 2 * l_idx] += math.radians(5.0) * float(np.sign(torques_pos[l_idx, 0].item()))
+                mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+                tip_hip_left = _foot_tip_world(wrapper.mj_model, wrapper.mj_data, l_idx + 1)
+                left_disp = float(np.dot((tip_hip_left[:2] - tip_0[:2]), u_limb_left))
+                assert left_disp > 0.01, f"Leg {l_idx + 1} failed limb-local left displacement: {left_disp}"
+
+                # 2) Apply +ankle delta driven by positive servo torque -> must move strictly DOWN (-z)
+                wrapper.mj_data.qpos[:] = base_qpos
+                wrapper.mj_data.qpos[7 + 2 * l_idx + 1] += math.radians(5.0) * float(np.sign(torques_pos[l_idx, 1].item()))
+                mujoco.mj_forward(wrapper.mj_model, wrapper.mj_data)
+                tip_ank_down = _foot_tip_world(wrapper.mj_model, wrapper.mj_data, l_idx + 1)
+                dz = float(tip_ank_down[2] - tip_0[2])
+                assert dz < -0.01, f"Leg {l_idx + 1} failed downward ankle displacement: {dz}"
+    finally:
+        wrapper.close()
+
+
 
 
