@@ -141,8 +141,9 @@ class TrajectoryReplayBuffer:
         act_batch = []
         rew_batch = []
         val_batch = []
-        samples_batch = []
-        weights_batch = []
+        samp_seqs: List[List[np.ndarray]] = []
+        w_seqs: List[List[np.ndarray]] = []
+        max_samp_k_cand = 1
         ctx_batch = []
         mask_batch = []
         hist_batch = []
@@ -151,7 +152,6 @@ class TrajectoryReplayBuffer:
         max_limbs_batch = 0
         kin_valid = True
         jcmd_seqs: List[List[np.ndarray]] = []
-        jcmd_k_cand: Optional[int] = None
         jcmd_n_j: Optional[int] = None
         max_jcmd_limbs = 0
         jcmd_valid = True
@@ -168,8 +168,8 @@ class TrajectoryReplayBuffer:
             act_seq = []
             rew_seq = []
             val_seq = []
-            samp_seq = []
-            w_seq = []
+            samp_seq: List[np.ndarray] = []
+            w_seq: List[np.ndarray] = []
             hist_seq = []
             kin_seq: List[np.ndarray] = []
             jcmd_seq: List[np.ndarray] = []
@@ -178,8 +178,17 @@ class TrajectoryReplayBuffer:
                 step = min(start + k, T - 1)
                 obs_seq.append(traj.obs[step])
                 val_seq.append(self.compute_td_target(traj, step))
-                samp_seq.append(traj.mcts_policy_samples[step])
-                w_seq.append(traj.mcts_policy_weights[step])
+                raw_s = np.asarray(traj.mcts_policy_samples[step], dtype=np.float32)
+                if raw_s.ndim == 1:
+                    raw_s = raw_s[np.newaxis, :]
+                if raw_s.shape[1] < self.max_action_dim:
+                    raw_s = np.pad(raw_s, ((0, 0), (0, self.max_action_dim - raw_s.shape[1])))
+                elif raw_s.shape[1] > self.max_action_dim:
+                    raw_s = raw_s[:, : self.max_action_dim]
+                raw_w = np.asarray(traj.mcts_policy_weights[step], dtype=np.float32).reshape(-1)
+                max_samp_k_cand = max(max_samp_k_cand, int(raw_s.shape[0]))
+                samp_seq.append(raw_s)
+                w_seq.append(raw_w)
                 hist_seq.append(
                     build_step_history(
                         traj,
@@ -219,14 +228,14 @@ class TrajectoryReplayBuffer:
                     jcmd_valid = False
                 else:
                     arr_jc = np.asarray(step_jcmd, dtype=np.float32)
-                    if arr_jc.ndim != 4 or arr_jc.shape[-1] != 3:
+                    if arr_jc.ndim != 4 or arr_jc.shape[-1] != 3 or arr_jc.shape[0] < 1:
                         jcmd_valid = False
                     else:
-                        if jcmd_k_cand is None:
-                            jcmd_k_cand = int(arr_jc.shape[0])
+                        if jcmd_n_j is None:
                             jcmd_n_j = int(arr_jc.shape[2])
-                        elif int(arr_jc.shape[0]) != jcmd_k_cand or int(arr_jc.shape[2]) != jcmd_n_j:
+                        elif int(arr_jc.shape[2]) != jcmd_n_j:
                             jcmd_valid = False
+                        max_samp_k_cand = max(max_samp_k_cand, int(arr_jc.shape[0]))
                         max_jcmd_limbs = max(max_jcmd_limbs, int(arr_jc.shape[1]))
                         jcmd_seq.append(arr_jc)
 
@@ -242,8 +251,8 @@ class TrajectoryReplayBuffer:
             act_batch.append(np.stack(act_seq, axis=0))
             rew_batch.append(np.array(rew_seq, dtype=np.float32))
             val_batch.append(np.array(val_seq, dtype=np.float32))
-            samples_batch.append(np.stack(samp_seq, axis=0))
-            weights_batch.append(np.stack(w_seq, axis=0))
+            samp_seqs.append(samp_seq)
+            w_seqs.append(w_seq)
             ctx_batch.append(traj.context)
             mask_batch.append(traj.action_mask)
             hist_batch.append(np.stack(hist_seq, axis=0))
@@ -251,6 +260,31 @@ class TrajectoryReplayBuffer:
                 kin_seqs.append(kin_seq)
             if jcmd_valid:
                 jcmd_seqs.append(jcmd_seq)
+
+        samples_batch = []
+        weights_batch = []
+        for s_seq, w_seq in zip(samp_seqs, w_seqs):
+            aligned_s = []
+            aligned_w = []
+            for raw_s, raw_w in zip(s_seq, w_seq):
+                n_r = int(raw_s.shape[0])
+                if n_r != max_samp_k_cand:
+                    r_idx = np.arange(max_samp_k_cand) % max(1, n_r)
+                    raw_s = raw_s[r_idx]
+                    raw_w = raw_w[np.arange(max_samp_k_cand) % max(1, raw_w.shape[0])]
+                elif raw_w.shape[0] != max_samp_k_cand:
+                    raw_w = raw_w[np.arange(max_samp_k_cand) % max(1, raw_w.shape[0])]
+                w_sum = float(np.sum(raw_w))
+                if w_sum > 1e-8 and np.isfinite(w_sum):
+                    raw_w = (raw_w / w_sum).astype(np.float32)
+                else:
+                    raw_w = np.full(
+                        max_samp_k_cand, 1.0 / float(max_samp_k_cand), dtype=np.float32
+                    )
+                aligned_s.append(raw_s)
+                aligned_w.append(raw_w)
+            samples_batch.append(np.stack(aligned_s, axis=0))
+            weights_batch.append(np.stack(aligned_w, axis=0))
 
         kin_tensor: Optional[torch.Tensor] = None
         if (
@@ -277,13 +311,15 @@ class TrajectoryReplayBuffer:
             jcmd_valid
             and len(jcmd_seqs) == len(traj_indices)
             and max_jcmd_limbs > 0
-            and jcmd_k_cand is not None
             and jcmd_n_j is not None
         ):
             jcmd_batch = []
             for seq in jcmd_seqs:
                 padded_jc = []
                 for arr_jc in seq:
+                    if arr_jc.shape[0] != max_samp_k_cand:
+                        r_idx = np.arange(max_samp_k_cand) % max(1, arr_jc.shape[0])
+                        arr_jc = arr_jc[r_idx]
                     if arr_jc.shape[1] < max_jcmd_limbs:
                         pad_l = max_jcmd_limbs - arr_jc.shape[1]
                         pad_arr = np.zeros(
@@ -671,10 +707,15 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
         if limb_kinematics is not None:
             self.current_limb_kinematics = np.asarray(limb_kinematics, dtype=np.float32).copy()
             self._last_limb_kinematics = self.current_limb_kinematics.copy()
+        else:
+            self._last_limb_kinematics = None
 
         self.episode_history_deque.clear()
         self._running_prev_cum = None
         self._pending_history_step = None
+        self._last_mcts_info = None
+        self._last_mcts_joint_commands = None
+        self.last_executed_joint_command = None
         self._latent_noise_unit = None
         self._committed_peak = None
         self._mode_hold_remaining = 0
@@ -1160,14 +1201,15 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             else:
                 self.last_executed_joint_command = None
 
-            prev_rate = float(self._diagnostics.get("mcts_recalc_rate", 1.0))
-            self._diagnostics["mcts_recalc_rate"] = 0.98 * prev_rate + 0.02 * (
-                1.0 if self._last_mcts_executed else 0.0
-            )
+            if not deterministic:
+                prev_rate = float(self._diagnostics.get("mcts_recalc_rate", 1.0))
+                self._diagnostics["mcts_recalc_rate"] = 0.98 * prev_rate + 0.02 * (
+                    1.0 if self._last_mcts_executed else 0.0
+                )
 
         self._last_mcts_info = (root_samples, policy_weights, root_value)
         self._last_mcts_joint_commands = root_jcmds
-        if len(self.current_trajectory) == 0:
+        if not deterministic and len(self.current_trajectory) == 0:
             self._diagnostics["v_s0"] = float(root_value)
 
         final_act = chosen_action * self.current_action_mask
@@ -1245,20 +1287,51 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
         else:
             act_arr = act_arr[: self.cfg.max_action_dim]
 
+        target_k = max(1, int(self.cfg.k_act))
         if self._last_mcts_info is not None:
-            root_samples, policy_weights, root_value = self._last_mcts_info
-            step_jcmds = self._last_mcts_joint_commands
+            raw_samples, raw_weights, root_value = self._last_mcts_info
+            rs = np.asarray(raw_samples, dtype=np.float32)
+            if rs.ndim == 1:
+                rs = rs[np.newaxis, :]
+            if rs.shape[1] < self.cfg.max_action_dim:
+                rs = np.pad(rs, ((0, 0), (0, self.cfg.max_action_dim - rs.shape[1])))
+            elif rs.shape[1] > self.cfg.max_action_dim:
+                rs = rs[:, : self.cfg.max_action_dim]
+            rw = np.asarray(raw_weights, dtype=np.float32).reshape(-1)
+            if rs.shape[0] != target_k or rw.shape[0] != target_k:
+                r_idx = np.arange(target_k) % max(1, rs.shape[0])
+                w_idx = np.arange(target_k) % max(1, rw.shape[0])
+                rs = rs[r_idx]
+                rw = rw[w_idx]
+            w_sum = float(np.sum(rw))
+            if w_sum > 1e-8 and np.isfinite(w_sum):
+                policy_weights = (rw / w_sum).astype(np.float32)
+            else:
+                policy_weights = np.full(target_k, 1.0 / float(target_k), dtype=np.float32)
+            root_samples = rs.astype(np.float32, copy=False)
+
+            raw_jc = self._last_mcts_joint_commands
+            if raw_jc is not None:
+                jc_arr = np.asarray(raw_jc, dtype=np.float32)
+                if jc_arr.ndim == 4 and jc_arr.shape[-1] == 3 and jc_arr.shape[0] >= 1:
+                    if jc_arr.shape[0] != target_k:
+                        jc_arr = jc_arr[np.arange(target_k) % jc_arr.shape[0]]
+                    step_jcmds = jc_arr
+                else:
+                    step_jcmds = None
+            else:
+                step_jcmds = None
         else:
-            root_samples = np.tile(act_arr, (self.cfg.k_act, 1))
+            root_samples = np.tile(act_arr, (target_k, 1))
             policy_weights = np.full(
-                self.cfg.k_act, 1.0 / self.cfg.k_act, dtype=np.float32
+                target_k, 1.0 / float(target_k), dtype=np.float32
             )
             root_value = float(reward)
             exec_jc_in = info.get("executed_joint_command", None)
             if exec_jc_in is not None:
                 jc_arr = np.asarray(exec_jc_in, dtype=np.float32)
                 if jc_arr.ndim == 3 and jc_arr.shape[-1] == 3:
-                    step_jcmds = np.tile(jc_arr[np.newaxis, ...], (self.cfg.k_act, 1, 1, 1))
+                    step_jcmds = np.tile(jc_arr[np.newaxis, ...], (target_k, 1, 1, 1))
                 else:
                     step_jcmds = None
             else:
@@ -1302,6 +1375,7 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             self.episode_history_deque.clear()
             self._running_prev_cum = None
             self._pending_history_step = None
+            self.last_executed_joint_command = None
             self._latent_noise_unit = None
             self._committed_peak = None
             self._mode_hold_remaining = 0

@@ -91,59 +91,78 @@ def evaluate_benchmark_suite(
         },
     }
 
+    saved_ctx = agent.current_context.copy() * 1000.0
+    saved_mask = agent.current_action_mask.copy()
+    saved_kin = (
+        agent.current_limb_kinematics.copy()
+        if agent.current_limb_kinematics is not None
+        else None
+    )
+    saved_jr = getattr(agent, "_joint_ranges_rad", None)
+    if saved_jr is not None:
+        saved_jr = saved_jr.copy()
+
     results: Dict[str, Dict[str, float]] = {}
-    for name, spec in suite_specs.items():
-        obs, info = env.reset(
-            options={
-                "tweak_vector": spec["tweak"],
-                "num_legs": spec["num_legs"],
-                "eval_mode": True,
-            }
-        )
-        morph_mask = info.get(
-            "morphology_mask",
-            np.ones(agent.cfg.max_action_dim, dtype=np.float32),
-        )
-        agent.set_episode_context(
-            tweak_vector=info.get("perceived_tweak_vector", spec["tweak"]),
-            action_mask=morph_mask,
-            limb_kinematics=info.get("limb_kinematics"),
-            joint_ranges_rad=info.get("joint_ranges_rad"),
-        )
-
-        ep_return = 0.0
-        steps = 0
-        last_info = info
-        while steps < max_steps:
-            action = agent.select_action(
-                obs, deterministic=True, limb_kinematics=last_info.get("limb_kinematics")
+    try:
+        for name, spec in suite_specs.items():
+            obs, info = env.reset(
+                options={
+                    "tweak_vector": spec["tweak"],
+                    "num_legs": spec["num_legs"],
+                    "eval_mode": True,
+                }
             )
-            obs, reward, terminated, truncated, last_info = env.step(action)
-            if getattr(env, "pure_velocity_reward_mode", False) and "pure_vel_reward" in last_info:
-                ep_return += float(last_info["pure_vel_reward"])
-            else:
-                ep_return += float(last_info.get("raw_env_reward", reward))
-            steps += 1
-            if terminated or truncated:
-                break
+            morph_mask = info.get(
+                "morphology_mask",
+                np.ones(agent.cfg.max_action_dim, dtype=np.float32),
+            )
+            agent.set_episode_context(
+                tweak_vector=info.get("perceived_tweak_vector", spec["tweak"]),
+                action_mask=morph_mask,
+                limb_kinematics=info.get("limb_kinematics"),
+                joint_ranges_rad=info.get("joint_ranges_rad"),
+            )
 
-        brl_m = last_info.get("brl_metrics", {})
-        results[name] = {
-            "return": float(ep_return),
-            "steps": float(steps),
-            "x_velocity": float(brl_m.get("x_velocity", 0.0)),
-            "total_distance": float(brl_m.get("total_distance", 0.0)),
-        }
-        dist_val = float(brl_m.get("total_distance", 0.0))
-        vel_val = float(brl_m.get("x_velocity", 0.0))
-        suite_line = (
-            f"    * {name:<16}: Return = {ep_return:+7.2f} | Steps = {steps:4d}/{max_steps} | "
-            f"Dist = {dist_val:+6.2f}m | Vel = {vel_val:+6.3f} m/s"
+            ep_return = 0.0
+            steps = 0
+            last_info = info
+            while steps < max_steps:
+                action = agent.select_action(
+                    obs, deterministic=True, limb_kinematics=last_info.get("limb_kinematics")
+                )
+                obs, reward, terminated, truncated, last_info = env.step(action)
+                if getattr(env, "pure_velocity_reward_mode", False) and "pure_vel_reward" in last_info:
+                    ep_return += float(last_info["pure_vel_reward"])
+                else:
+                    ep_return += float(last_info.get("raw_env_reward", reward))
+                steps += 1
+                if terminated or truncated:
+                    break
+
+            brl_m = last_info.get("brl_metrics", {})
+            results[name] = {
+                "return": float(ep_return),
+                "steps": float(steps),
+                "x_velocity": float(brl_m.get("x_velocity", 0.0)),
+                "total_distance": float(brl_m.get("total_distance", 0.0)),
+            }
+            dist_val = float(brl_m.get("total_distance", 0.0))
+            vel_val = float(brl_m.get("x_velocity", 0.0))
+            suite_line = (
+                f"    * {name:<16}: Return = {ep_return:+7.2f} | Steps = {steps:4d}/{max_steps} | "
+                f"Dist = {dist_val:+6.2f}m | Vel = {vel_val:+6.3f} m/s"
+            )
+            if verbose:
+                print(suite_line, flush=True)
+            if log_fn is not None:
+                log_fn(suite_line)
+    finally:
+        agent.set_episode_context(
+            tweak_vector=saved_ctx,
+            action_mask=saved_mask,
+            limb_kinematics=saved_kin,
+            joint_ranges_rad=saved_jr,
         )
-        if verbose:
-            print(suite_line, flush=True)
-        if log_fn is not None:
-            log_fn(suite_line)
 
     return results
 

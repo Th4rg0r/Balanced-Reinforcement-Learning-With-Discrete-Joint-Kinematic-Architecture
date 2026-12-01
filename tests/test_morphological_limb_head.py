@@ -883,4 +883,82 @@ def test_joint_command_policy_loss_and_hexapod_backbone_tokens():
     agent_reloaded.load_state_dict(legacy_sd)
 
 
+def test_deterministic_eval_to_disciple_unroll_shape_safety():
+    """Regression test for post-eval Disciple crash:
+    1) Running deterministic select_action (where n_cand = num_torque_peaks = 4 != k_act = 12)
+       followed by set_episode_context and Disciple observe_transition must never mix (4, D)
+       and (12, D) mcts_policy_samples in the replay buffer.
+    2) Even if a legacy trajectory contains mixed candidate counts across steps, sample_unroll_batch
+       and train_step align them without raising ValueError.
+    """
+    cfg = LAMCTSConfig(
+        obs_dim=27,
+        max_action_dim=12,
+        n_sim=4,
+        n_sim_eval=4,
+        k_act=12,
+        num_torque_peaks=4,
+        num_angle_peaks=2,
+        batch_size=8,
+        unroll_steps=3,
+        joint_ready_mode=True,
+    )
+    disciple = LatentActionMCTSAgent(config=cfg, device="cpu")
+
+    # Simulate end of Hexapod deterministic eval (select_action with deterministic=True, NO observe_transition)
+    obs_hex = np.zeros(27, dtype=np.float32)
+    kin_hex = np.zeros((6, 27), dtype=np.float32)
+    kin_hex[:, 11:13] = 0.35
+    disciple.set_episode_context(
+        tweak_vector=np.zeros(18, dtype=np.float32),
+        action_mask=np.ones(12, dtype=np.float32),
+        limb_kinematics=kin_hex,
+    )
+    _ = disciple.select_action(obs_hex, deterministic=True, limb_kinematics=kin_hex)
+    assert disciple._last_mcts_info is not None
+
+    # Next episode: Disciple receives set_episode_context + observe_transition only (never calls select_action)
+    kin_4 = np.zeros((4, 27), dtype=np.float32)
+    kin_4[:, 11:13] = 0.35
+    mask_4 = np.array([1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0], dtype=np.float32)
+    disciple.set_episode_context(
+        tweak_vector=np.zeros(18, dtype=np.float32),
+        action_mask=mask_4,
+        limb_kinematics=kin_4,
+    )
+    assert disciple._last_mcts_info is None
+    assert disciple._last_mcts_joint_commands is None
+
+    exec_jc = np.zeros((4, 2, 3), dtype=np.float32)
+    exec_jc[..., 1] = 0.6
+    for step_i in range(6):
+        done = step_i == 5
+        disciple.observe_transition(
+            obs=obs_hex,
+            action=np.zeros(8, dtype=np.float32),
+            reward=1.0,
+            next_obs=obs_hex,
+            terminated=done,
+            truncated=False,
+            info={"limb_kinematics": kin_4, "executed_joint_command": exec_jc},
+        )
+
+    assert len(disciple.replay_buffer) == 1
+    traj = disciple.replay_buffer.trajectories[0]
+    for s_arr, w_arr, jc_arr in zip(
+        traj.mcts_policy_samples, traj.mcts_policy_weights, traj.mcts_joint_commands
+    ):
+        assert s_arr.shape == (12, 12)
+        assert w_arr.shape == (12,)
+        assert jc_arr is not None and jc_arr.shape == (12, 4, 2, 3)
+
+    # Also corrupt step 0 in-place to (4, 12) / (4,) / (4, 4, 2, 3) to verify sample_unroll_batch resilience
+    traj.mcts_policy_samples[0] = traj.mcts_policy_samples[0][:4].copy()
+    traj.mcts_policy_weights[0] = np.full(4, 0.25, dtype=np.float32)
+    traj.mcts_joint_commands[0] = traj.mcts_joint_commands[0][:4].copy()
+
+    metrics = disciple.train_step()
+    assert np.isfinite(metrics["loss_total"])
+
+
 
