@@ -34,7 +34,7 @@ la_mcts:
   c_reg: 0.0001
   n_sim: 32
   n_sim_eval: 64
-  k_act: 8
+  k_act: 16
   c_1: 2.00
   c_2: 19652.0
   root_tau_beta: 1.0
