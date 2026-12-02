@@ -31,16 +31,22 @@ la_mcts:
   k_act: 16
   c_1: 1.50
   c_2: 19652.0
-  root_tau_beta: 1.0
-  inner_tau_beta: 0.8
+  root_tau_beta: 0.85
+  inner_tau_beta: 0.70
   root_dirichlet_alpha: 0.3
   root_exploration_fraction: 0.0
   root_exploration_fraction_end: 0.0
-  tau_act_train: 1.0
+  tau_act_train: 0.25
+  tau_act_train_end: 0.10
   tau_act_eval: 0.05
   adaptive_exploration: true
-  min_policy_std_target: 0.20
-  exploration_boost_max: 2.25
+  min_policy_std_target: 0.14
+  min_policy_std_target_end: 0.08
+  exploration_boost_max: 1.15
+  latent_noise_std: 0.01
+  latent_noise_std_end: 0.0
+  mode_hold_steps: 4
+  mode_commitment_prob: 0.20
   lr: 0.0001
   batch_size: 128
   buffer_capacity: 50000

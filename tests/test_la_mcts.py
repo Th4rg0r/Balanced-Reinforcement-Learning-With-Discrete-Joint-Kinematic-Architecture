@@ -660,8 +660,11 @@ def test_needle_point_d_critic_warmup_and_config_defaults() -> None:
         warnings.simplefilter("always")
         sys_cfg = load_config("config/default_config.yaml")
     assert not caught, f"Unexpected config warnings: {[str(w.message) for w in caught]}"
-    assert np.isclose(sys_cfg.la_mcts.latent_noise_std, 0.03)
-    assert sys_cfg.la_mcts.mode_hold_steps == 8
+    assert np.isclose(sys_cfg.la_mcts.root_exploration_fraction, 0.0)
+    assert np.isclose(sys_cfg.la_mcts.tau_act_train, 0.25)
+    assert np.isclose(sys_cfg.la_mcts.latent_noise_std, 0.01)
+    assert sys_cfg.la_mcts.mode_hold_steps == 4
+    assert np.isclose(sys_cfg.la_mcts.mode_commitment_prob, 0.20)
     assert sys_cfg.ant_morph.pure_velocity_reward_mode is True
     assert np.isclose(sys_cfg.ant_morph.pure_vel_min_threshold, 0.0)
     assert np.isclose(sys_cfg.ant_morph.pure_vel_start_return_ref, 1000.0)
