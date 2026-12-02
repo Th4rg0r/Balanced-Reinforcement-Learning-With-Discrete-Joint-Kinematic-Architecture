@@ -34,7 +34,8 @@ la_mcts:
   root_tau_beta: 1.0
   inner_tau_beta: 0.8
   root_dirichlet_alpha: 0.3
-  root_exploration_fraction: 0.30
+  root_exploration_fraction: 0.0
+  root_exploration_fraction_end: 0.0
   tau_act_train: 1.0
   tau_act_eval: 0.05
   adaptive_exploration: true

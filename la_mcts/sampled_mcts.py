@@ -115,7 +115,7 @@ class SampledContinuousMCTS:
         tau_act: float = 1.0,
         batch_leaf_eval: int = 8,
         root_dirichlet_alpha: float = 0.3,
-        root_exploration_fraction: float = 0.25,
+        root_exploration_fraction: float = 0.0,
         latent_ema_decay: float = 0.4,
     ) -> None:
         self.actor_head = actor_head

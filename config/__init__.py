@@ -57,8 +57,8 @@ class LAMCTSConfig:
     root_tau_beta: float = 1.0
     inner_tau_beta: float = 0.8
     root_dirichlet_alpha: float = 0.3
-    root_exploration_fraction: float = 0.30
-    root_exploration_fraction_end: float = 0.10
+    root_exploration_fraction: float = 0.0
+    root_exploration_fraction_end: float = 0.0
     tau_act_train: float = 1.0
     tau_act_train_end: float = 0.15
     tau_act_eval: float = 0.05

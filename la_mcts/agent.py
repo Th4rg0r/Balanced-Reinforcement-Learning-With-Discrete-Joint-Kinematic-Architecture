@@ -438,7 +438,7 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             inner_tau_beta=self.cfg.inner_tau_beta,
             tau_act=self.cfg.tau_act_train,
             root_dirichlet_alpha=getattr(self.cfg, "root_dirichlet_alpha", 0.3),
-            root_exploration_fraction=getattr(self.cfg, "root_exploration_fraction", 0.25),
+            root_exploration_fraction=getattr(self.cfg, "root_exploration_fraction", 0.0),
             latent_ema_decay=latent_ema_decay,
         )
 
