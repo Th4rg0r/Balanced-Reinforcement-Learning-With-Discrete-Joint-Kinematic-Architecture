@@ -144,6 +144,19 @@ ant_morph:
   leg_sector_margin: 0.08            # fractional sector boundary margin (0.08 = 8% margin on each sector edge)
   random_spawn_yaw: false             # training-only: land on the surface at a random yaw angle in [0, 360) degrees
 
+dog_morph:
+  env_id: UnitreeGo1-v0
+  max_episode_steps: 1000
+  healthy_z_range: [0.18, 0.60]
+  max_action_capacity: 12
+
+humanoid_morph:
+  env_id: Humanoid-v5
+  include_cfrc_ext: true
+  max_episode_steps: 1000
+  healthy_z_range: [1.0, 2.0]
+  max_action_capacity: 17
+
 # Run protocol defaults for experiments/train_ant_brl.py (CLI flags override; 0 = automatic)
 run:
   seeds: 6
