@@ -164,12 +164,12 @@ class MorphologicalHumanoidBRLWrapper(gym.Wrapper):
         self.current_tweak = np.clip(t_arr[:18], 0.0, 1000.0)
         t = self.current_tweak[:12]
 
-        # w1: Torso mass scaling [0.7x, 1.8x]
-        scale_torso = 0.70 + 1.10 * (t[0] / 1000.0)
-        # w2: Arm mass scaling [0.6x, 1.5x]
-        scale_arms = 0.60 + 0.90 * (t[1] / 1000.0)
-        # w3: Leg mass scaling [0.6x, 1.6x]
-        scale_legs = 0.60 + 1.00 * (t[2] / 1000.0)
+        # w1: Torso mass scaling [1.0x, 1.8x] (nominal 1.0x at w=0)
+        scale_torso = 1.0 + 0.80 * (t[0] / 1000.0)
+        # w2: Arm mass scaling [1.0x, 1.5x] (nominal 1.0x at w=0)
+        scale_arms = 1.0 + 0.50 * (t[1] / 1000.0)
+        # w3: Leg mass scaling [1.0x, 1.6x] (nominal 1.0x at w=0)
+        scale_legs = 1.0 + 0.60 * (t[2] / 1000.0)
         # w4: Left/Right limb asymmetry [1.0 +/- 0.35 * w4/1000]
         asym_ratio = 0.35 * (t[3] / 1000.0)
         scale_left = 1.0 + asym_ratio
@@ -197,27 +197,27 @@ class MorphologicalHumanoidBRLWrapper(gym.Wrapper):
         model.body_mass[:] = new_mass
         model.body_inertia[:] = new_inertia
 
-        # w5: Joint damping [0.4x, 2.5x]
-        scale_damp = 0.40 + 2.10 * (t[4] / 1000.0)
+        # w5: Joint damping [1.0x, 2.5x] (nominal 1.0x at w=0)
+        scale_damp = 1.0 + 1.50 * (t[4] / 1000.0)
         model.dof_damping[:] = self._nom_dof_damping * scale_damp
 
-        # w6: Ground friction [0.2x, 2.0x] (higher tweak = lower friction / slippery ice).
+        # w6: Ground friction [0.2x, 1.0x] (nominal 1.0x at w=0; higher tweak = slippery ice).
         # MuJoCo combines contact friction as max(geom1, geom2), so scaling only the foot
         # geoms would be masked by the floor (friction 1.0) and ice would have no effect.
         # Scale all geoms (incl. floor) so the effective foot-floor friction really changes.
-        scale_fric = 0.20 + 1.80 * (1.0 - t[5] / 1000.0)
+        scale_fric = 1.0 - 0.80 * (t[5] / 1000.0)
         new_friction = self._nom_geom_friction.copy()
         new_friction[:, 0] *= scale_fric
         model.geom_friction[:] = new_friction
 
-        # w7: Gravity perturbation [nominal -9.81 to -12.5 m/s^2]
+        # w7: Gravity perturbation [nominal -9.81 to -12.31 m/s^2]
         grav_shift = 2.5 * (t[6] / 1000.0)
         new_grav = self._nom_gravity.copy()
         new_grav[2] -= grav_shift
         model.opt.gravity[:] = new_grav
 
-        # w8: Actuator gear / motor strength scaling [0.6x, 1.4x]
-        scale_motor = 0.60 + 0.80 * (1.0 - t[7] / 1000.0)
+        # w8: Actuator gear / motor strength scaling [0.6x, 1.0x] (nominal 1.0x at w=0)
+        scale_motor = 1.0 - 0.40 * (t[7] / 1000.0)
         model.actuator_gear[:] = self._nom_actuator_gear * scale_motor
 
         mujoco.mj_setConst(model, data)

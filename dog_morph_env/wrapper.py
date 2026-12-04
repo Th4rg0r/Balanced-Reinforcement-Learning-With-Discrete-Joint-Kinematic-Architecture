@@ -160,6 +160,7 @@ class MorphologicalDogBRLWrapper(gym.Env):
         self._wind_head_mag = 0.0
         self._sensor_noise_std = 0.0
         self._prev_x = 0.0
+        self._start_x = 0.0
         self._step_count = 0
         self._ep_energy = 0.0
         self._healthy_steps = 0
@@ -211,8 +212,8 @@ class MorphologicalDogBRLWrapper(gym.Env):
         friction_factor = max(0.15, 1.0 - 0.75 * float(norm_tweak[5]))
         self.model.geom_friction[:, 0] *= friction_factor
 
-        # 6: Gravity scale (0.8x to 1.3x)
-        grav_scale = 1.0 + 0.30 * (float(norm_tweak[6]) - 0.5)
+        # 6: Gravity scale [1.0x, 1.3x] (nominal -9.81 m/s^2 at w=0)
+        grav_scale = 1.0 + 0.30 * float(norm_tweak[6])
         self.model.opt.gravity[2] = -9.81 * grav_scale
 
         # 7: Actuator gear / torque authority (1.0 down to 0.5)
@@ -473,6 +474,7 @@ class MorphologicalDogBRLWrapper(gym.Env):
         mujoco.mj_forward(self.model, self.data)
 
         self._prev_x = float(self.data.qpos[0])
+        self._start_x = self._prev_x
         self._step_count = 0
         self._ep_energy = 0.0
         self._healthy_steps = 0
@@ -563,6 +565,8 @@ class MorphologicalDogBRLWrapper(gym.Env):
         dt = self.frame_skip * self.model.opt.timestep
         vx = (curr_x - self._prev_x) / dt
         self._prev_x = curr_x
+        dist = curr_x - self._start_x
+        mean_vx = dist / (max(1, self._step_count) * dt)
 
         torso_z = float(self.data.qpos[2])
         roll, pitch, _ = _quat_to_euler(self.data.qpos[3:7])
@@ -609,8 +613,8 @@ class MorphologicalDogBRLWrapper(gym.Env):
                 "forward_reward": float(forward_reward),
                 "healthy_reward": float(healthy_reward),
                 "ctrl_cost": float(ctrl_cost),
-                "x_velocity": float(vx),
-                "total_distance": float(curr_x),
+                "x_velocity": float(mean_vx),
+                "total_distance": float(dist),
                 "energy_cost": float(self._ep_energy),
                 "healthy_steps": int(self._healthy_steps),
                 "tweak_vector": self._current_tweak.copy(),
