@@ -156,6 +156,8 @@ class MorphologicalDogBRLWrapper(gym.Env):
         self._current_tweak = np.zeros(18, dtype=np.float32)
         self._action_mask = np.ones(self.act_dim, dtype=np.float32)
         self._wind_state = np.zeros(3, dtype=np.float64)
+        self._wind_lateral_mag = 0.0
+        self._wind_head_mag = 0.0
         self._sensor_noise_std = 0.0
         self._prev_x = 0.0
         self._step_count = 0

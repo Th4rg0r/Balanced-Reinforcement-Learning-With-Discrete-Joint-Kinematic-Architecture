@@ -22,7 +22,11 @@ dependencies = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["config*", "la_mcts*", "brl_core*", "ant_morph_env*", "experiments*"]
+include = ["config*", "la_mcts*", "brl_core*", "ant_morph_env*", "dog_morph_env*", "humanoid_morph_env*", "experiments*"]
+
+[tool.setuptools.package-data]
+dog_morph_env = ["assets/*.xml"]
+config = ["*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

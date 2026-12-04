@@ -74,6 +74,17 @@ class MorphologicalHumanoidBRLWrapper(gym.Wrapper):
 
         self._capture_nominal_physics()
 
+        inner_space = getattr(self.unwrapped, "action_space", None)
+        if isinstance(inner_space, spaces.Box):
+            low = np.asarray(inner_space.low, dtype=np.float32)
+            high = np.asarray(inner_space.high, dtype=np.float32)
+        else:
+            low = -0.4 * np.ones(self.act_dim, dtype=np.float32)
+            high = 0.4 * np.ones(self.act_dim, dtype=np.float32)
+        self._act_center = 0.5 * (high + low)
+        self._act_half_range = 0.5 * (high - low)
+        self._dt = float(getattr(self.unwrapped, "dt", 0.015))
+
         self.perception_filter = PerceptionDistortionFilter(
             slice_spec=ModalitySliceSpec.create_humanoid_spec(self.canonical_obs_dim),
             obs_dim=self.canonical_obs_dim,
@@ -190,14 +201,13 @@ class MorphologicalHumanoidBRLWrapper(gym.Wrapper):
         scale_damp = 0.40 + 2.10 * (t[4] / 1000.0)
         model.dof_damping[:] = self._nom_dof_damping * scale_damp
 
-        # w6: Ground friction on feet [0.2x, 2.0x] (higher tweak = lower friction / slippery ice)
+        # w6: Ground friction [0.2x, 2.0x] (higher tweak = lower friction / slippery ice).
+        # MuJoCo combines contact friction as max(geom1, geom2), so scaling only the foot
+        # geoms would be masked by the floor (friction 1.0) and ice would have no effect.
+        # Scale all geoms (incl. floor) so the effective foot-floor friction really changes.
         scale_fric = 0.20 + 1.80 * (1.0 - t[5] / 1000.0)
         new_friction = self._nom_geom_friction.copy()
-        if self._foot_geoms:
-            for g in self._foot_geoms:
-                new_friction[g, 0] *= scale_fric
-        else:
-            new_friction[:, 0] *= scale_fric
+        new_friction[:, 0] *= scale_fric
         model.geom_friction[:] = new_friction
 
         # w7: Gravity perturbation [nominal -9.81 to -12.5 m/s^2]
@@ -455,7 +465,11 @@ class MorphologicalHumanoidBRLWrapper(gym.Wrapper):
         self, action: np.ndarray
     ) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
         action = np.asarray(action, dtype=np.float32)
-        exec_action = action[: self.act_dim]
+        # Agent actions are normalized to [-1, 1]; Humanoid-v5 actuators have ctrlrange
+        # [-0.4, 0.4]. Rescale so the full policy range maps onto the actuator range instead
+        # of saturating everything with |a| > 0.4 (and over-penalizing ctrl_cost).
+        norm_action = np.clip(action[: self.act_dim], -1.0, 1.0)
+        exec_action = (self._act_center + norm_action * self._act_half_range).astype(np.float32)
 
         # Apply Ornstein-Uhlenbeck lateral wind force (w10)
         w10_wind = float(self.current_tweak[9]) / 1000.0
@@ -472,11 +486,12 @@ class MorphologicalHumanoidBRLWrapper(gym.Wrapper):
 
         self._ep_steps += 1
         self._ep_return += float(reward)
-        self._ep_energy += float(np.sum(np.square(exec_action)))
+        self._ep_energy += float(np.sum(np.square(norm_action)))
 
         cur_x = float(self.mj_data.qpos[0])
         dist = cur_x - self._start_x
-        x_vel = dist / max(1, self._ep_steps) * 0.015
+        # Episode-average forward velocity in m/s (dt = frame_skip * timestep = 0.015 s).
+        x_vel = dist / (max(1, self._ep_steps) * self._dt)
 
         obs_arr = np.asarray(obs, dtype=np.float32)
         if obs_arr.shape[0] < self.canonical_obs_dim:

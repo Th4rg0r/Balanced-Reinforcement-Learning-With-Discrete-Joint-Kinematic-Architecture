@@ -1,0 +1,41 @@
+# =============================================================================
+# Balanced-Reinforcement-Learning-GMCTS - Python dependencies
+# =============================================================================
+# Tested with Python 3.11.9 (64-bit) on Windows. Versions below are pinned to the
+# exact versions of the working development environment (.venv).
+#
+# Quick setup on a new PC (from the repo root):
+#   py -3.11 -m venv .venv
+#   .\.venv\Scripts\python.exe -m pip install --upgrade pip
+#   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+#
+# Then e.g. the humanoid:
+#   .\.venv\Scripts\python.exe -m experiments.train_humanoid_brl --config config/humanoid_optimal_config.yaml
+#
+# GPU: the extra index below provides the CUDA 12.4 build of PyTorch (needs an
+# NVIDIA driver supporting CUDA 12.4+). Without an NVIDIA GPU, delete the
+# --extra-index-url line (CPU build from PyPI is installed) and pass --device cpu.
+# =============================================================================
+--extra-index-url https://download.pytorch.org/whl/cu124
+
+# --- Core (training: ant / dog / humanoid) ---
+torch==2.6.0
+numpy==2.4.6
+gymnasium[mujoco]==1.4.0
+mujoco==4.0.0
+PyYAML==6.0.3
+scipy==1.17.1
+
+# --- Hyperparameter optimization (experiments/optimize_hyperparams.py) ---
+optuna==5.0.0
+cmaes==0.13.1
+
+# --- Videos, plots, viewer (video_recorder / render_*_videos / plot_progress / spider_viewer) ---
+imageio==2.38.1
+imageio-ffmpeg==0.8.1
+matplotlib==3.11.2
+pillow==13.0.0
+glfw==2.11.0
+
+# --- Tests ---
+pytest==9.2.0
