@@ -61,6 +61,8 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         ctrl_cost_weight: float = 0.5,
         forward_return_ref: float = 5000.0,
         pure_velocity_reward_mode: bool = False,
+        pure_raw_reward_mode: bool = False,
+        pure_raw_reward: Optional[bool] = None,
         pure_vel_min_threshold: float = 0.0,
         pure_vel_start_return_ref: float = 1000.0,
         pure_vel_end_return_ref: float = 3000.0,
@@ -114,6 +116,9 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         self.ctrl_cost_weight = max(0.0, float(ctrl_cost_weight))
         self.forward_return_ref = max(1e-6, float(forward_return_ref))
         self.pure_velocity_reward_mode = bool(pure_velocity_reward_mode)
+        self.pure_raw_reward_mode = bool(
+            pure_raw_reward if pure_raw_reward is not None else pure_raw_reward_mode
+        )
         self.pure_vel_min_threshold = max(0.0, float(pure_vel_min_threshold))
         self.pure_vel_start_return_ref = max(0.0, float(pure_vel_start_return_ref))
         self.pure_vel_end_return_ref = max(
@@ -709,6 +714,14 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
             np.clip(pos_ret / max(self.exploration_return_ref, 1e-6), 0.0, 1.0)
         )
 
+    @property
+    def pure_raw_reward(self) -> bool:
+        return self.pure_raw_reward_mode
+
+    @pure_raw_reward.setter
+    def pure_raw_reward(self, val: bool) -> None:
+        self.pure_raw_reward_mode = bool(val)
+
     def get_current_pure_vel_raw_blend(self) -> float:
         """Returns linear blend weight in [0, 1] from pure velocity reward to raw_env_reward over [start_ref, end_ref]."""
         pos_ret = max(0.0, float(self._current_return))
@@ -1075,6 +1088,15 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
                 + pure_vel_raw_blend * raw_env_reward
             )
             reward = agent_reward
+        elif self.pure_raw_reward_mode:
+            # Pure benchmark raw_env_reward from episode 1 (no velocity-only phase or shaped curriculum blend).
+            blend_alpha = 1.0
+            exploration_progress = self.get_exploration_progress()
+            eff_forward_weight = 1.0
+            eff_ctrl_weight = 0.5
+            pure_vel_raw_blend = 1.0
+            agent_reward = raw_env_reward
+            reward = raw_env_reward
         else:
             blend_alpha = self.get_reward_blend_alpha()
             exploration_progress = self.get_exploration_progress()
@@ -1164,6 +1186,9 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         info["pure_vel_reward"] = float(pure_vel_reward)
         info["pure_vel_min_threshold"] = float(self.pure_vel_min_threshold)
         info["pure_vel_raw_blend"] = float(pure_vel_raw_blend)
+        info["pure_raw_reward_mode"] = bool(
+            self.pure_raw_reward_mode and not self.pure_velocity_reward_mode
+        )
         info["smooth_x_vel"] = float(smooth_x_vel)
         info["reward_blend_alpha"] = float(blend_alpha)
         info["exploration_progress"] = float(exploration_progress)

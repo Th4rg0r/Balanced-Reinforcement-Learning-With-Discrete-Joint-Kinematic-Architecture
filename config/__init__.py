@@ -157,7 +157,8 @@ class AntMorphConfig:
     min_healthy_vel: float = 0.10
     stationary_penalty_coef: float = 1.50
     stationary_vel_window: int = 20
-    pure_velocity_reward_mode: bool = True
+    pure_velocity_reward_mode: bool = False
+    pure_raw_reward_mode: bool = True
     pure_vel_min_threshold: float = 0.0
     pure_vel_start_return_ref: float = 1000.0
     pure_vel_end_return_ref: float = 3000.0
@@ -167,6 +168,14 @@ class AntMorphConfig:
     random_leg_angles: bool = False
     leg_sector_margin: float = 0.08
     random_spawn_yaw: bool = True
+
+    @property
+    def pure_raw_reward(self) -> bool:
+        return self.pure_raw_reward_mode
+
+    @pure_raw_reward.setter
+    def pure_raw_reward(self, val: bool) -> None:
+        self.pure_raw_reward_mode = bool(val)
 
 
 @dataclass
@@ -239,7 +248,14 @@ def config_from_dict(raw: Dict[str, Any]) -> SystemConfig:
 
     brl_raw = _filter_known(BRLConfig, dict(raw.get("brl", {}) or {}), "brl")
 
-    ant_raw = _filter_known(AntMorphConfig, dict(raw.get("ant_morph", {}) or {}), "ant_morph")
+    ant_in = dict(raw.get("ant_morph", {}) or {})
+    if "pure_raw_reward" in ant_in:
+        alias_val = ant_in.pop("pure_raw_reward")
+        ant_in.setdefault("pure_raw_reward_mode", alias_val)
+    if "pure_velocity_mode" in ant_in:
+        alias_vel = ant_in.pop("pure_velocity_mode")
+        ant_in.setdefault("pure_velocity_reward_mode", alias_vel)
+    ant_raw = _filter_known(AntMorphConfig, ant_in, "ant_morph")
     if "healthy_z_range" in ant_raw:
         ant_raw["healthy_z_range"] = tuple(ant_raw["healthy_z_range"])
 

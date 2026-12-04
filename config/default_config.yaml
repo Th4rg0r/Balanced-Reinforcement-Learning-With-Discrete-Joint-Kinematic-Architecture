@@ -132,7 +132,8 @@ ant_morph:
   min_healthy_vel: 0.0 # 0.05     # training-only: scale healthy_reward by clip(v_x / min_healthy_vel, 0, 1); 0.0 disables
   stationary_penalty_coef: 0.0 # 0.35  # training-only: extra per-step penalty coef * (1 - vel_gate) fed into MCTS rewards; 0.0 disables
   stationary_vel_window: 20      # steps (~1.0s) of rolling-mean x-velocity used for the velocity gate
-  pure_velocity_reward_mode: true    # pure signed distance/velocity reward up to 1000 raw return, blending to raw_reward by 3000
+  pure_velocity_reward_mode: false    # pure signed distance/velocity reward up to 1000 raw return, blending to raw_reward by 3000
+  pure_raw_reward_mode: true         # take 100% raw_env_reward from episode 1 (when pure_velocity_reward_mode is false)
   pure_vel_min_threshold: 0.0        # optional speed deadband (m/s) in pure_velocity_reward_mode (0.0 = exact distance scale)
   pure_vel_start_return_ref: 1000.0  # rolling-20 raw return where pure velocity reward begins blending toward raw_reward
   pure_vel_end_return_ref: 3000.0    # rolling-20 raw return where agent_reward reaches 100% raw_reward

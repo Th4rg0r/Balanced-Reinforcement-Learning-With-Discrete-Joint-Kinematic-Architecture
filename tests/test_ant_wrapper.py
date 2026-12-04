@@ -645,6 +645,63 @@ def test_pure_velocity_reward_mode_non_negative_and_blends_1000_to_3000() -> Non
         wrapper.close()
 
 
+def test_pure_raw_reward_mode_takes_raw_reward_from_beginning() -> None:
+    """Verifies pure_raw_reward_mode=True (with pure_velocity_reward_mode=False) uses 100% raw_env_reward right from episode 1."""
+    from config import config_from_dict
+
+    # Verify YAML/config alias support for both pure_raw_reward_mode and pure_raw_reward / pure_velocity_mode
+    cfg_alias = config_from_dict(
+        {"ant_morph": {"pure_velocity_mode": False, "pure_raw_reward": True}}
+    )
+    assert cfg_alias.ant_morph.pure_velocity_reward_mode is False
+    assert cfg_alias.ant_morph.pure_raw_reward_mode is True
+    assert cfg_alias.ant_morph.pure_raw_reward is True
+
+    wrapper = MorphologicalAntBRLWrapper(
+        fixed_action_space=True,
+        action_ema_alpha=1.0,
+        action_smoothness_coef=0.5,
+        min_healthy_vel=0.5,
+        stationary_penalty_coef=1.0,
+        forward_reward_weight=4.0,
+        ctrl_cost_weight=0.2,
+        pure_velocity_reward_mode=False,
+        pure_raw_reward_mode=True,
+    )
+    try:
+        wrapper.reset(seed=42, options={"eval_mode": False})
+        wrapper.target_return = 0.0
+        wrapper.current_return = 0.0
+
+        for step_idx in range(5):
+            act = np.full(12, 0.5 if step_idx % 2 == 0 else -0.5, dtype=np.float32)
+            _, rew, term, _, info = wrapper.step(act)
+            assert not term
+            assert info["pure_raw_reward_mode"] is True
+            assert float(info["reward_blend_alpha"]) == pytest.approx(1.0, abs=1e-6)
+            assert float(info["pure_vel_raw_blend"]) == pytest.approx(1.0, abs=1e-6)
+            assert float(info["forward_reward_weight"]) == pytest.approx(1.0, abs=1e-6)
+            assert float(info["ctrl_cost_weight"]) == pytest.approx(0.5, abs=1e-6)
+            assert rew == pytest.approx(float(info["raw_env_reward"]), abs=1e-6)
+            assert float(info["agent_reward"]) == pytest.approx(
+                float(info["raw_env_reward"]), abs=1e-6
+            )
+
+        brl_m = info["brl_metrics"]
+        assert float(brl_m["agent_episode_return"]) == pytest.approx(
+            float(brl_m["raw_episode_return"]), abs=1e-5
+        )
+
+        # Disabling pure_raw_reward_mode falls back to the shaped reward curriculum
+        wrapper.pure_raw_reward_mode = False
+        _, rew_shaped, _, _, info_shaped = wrapper.step(np.ones(12, dtype=np.float32))
+        assert info_shaped["pure_raw_reward_mode"] is False
+        assert float(info_shaped["forward_reward_weight"]) == pytest.approx(4.0, abs=1e-6)
+        assert abs(rew_shaped - float(info_shaped["raw_env_reward"])) > 1e-3
+    finally:
+        wrapper.close()
+
+
 def test_random_training_leg_count_sector_angles_and_spawn_yaw() -> None:
     """Verifies random 3-5 leg count, harsh-style angular sector placement, and 0-360 deg spawn yaw on training reset."""
     import math

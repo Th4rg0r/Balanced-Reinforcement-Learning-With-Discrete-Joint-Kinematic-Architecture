@@ -104,6 +104,8 @@ ant_morph:
   vel_shift_factor: 5000.0
   upside_down_time_limit: 0.0
   upside_down_penalty: 0.0
+  pure_velocity_reward_mode: false
+  pure_raw_reward_mode: false
 
 # Run protocol defaults for experiments/train_ant_brl.py (CLI flags override; 0 = automatic)
 run:

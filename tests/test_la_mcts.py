@@ -665,7 +665,9 @@ def test_needle_point_d_critic_warmup_and_config_defaults() -> None:
     assert np.isclose(sys_cfg.la_mcts.latent_noise_std, 0.01)
     assert sys_cfg.la_mcts.mode_hold_steps == 4
     assert np.isclose(sys_cfg.la_mcts.mode_commitment_prob, 0.20)
-    assert sys_cfg.ant_morph.pure_velocity_reward_mode is True
+    assert sys_cfg.ant_morph.pure_velocity_reward_mode is False
+    assert sys_cfg.ant_morph.pure_raw_reward_mode is True
+    assert sys_cfg.ant_morph.pure_raw_reward is True
     assert np.isclose(sys_cfg.ant_morph.pure_vel_min_threshold, 0.0)
     assert np.isclose(sys_cfg.ant_morph.pure_vel_start_return_ref, 1000.0)
     assert np.isclose(sys_cfg.ant_morph.pure_vel_end_return_ref, 3000.0)

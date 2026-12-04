@@ -269,6 +269,7 @@ def create_rendering_env(env_type: str, cfg: SystemConfig) -> gym.Env:
             exploration_return_ref=getattr(ant_cfg, "exploration_return_ref", 3000.0),
             forward_reward_weight=getattr(ant_cfg, "forward_reward_weight", 4.0),
             pure_velocity_reward_mode=getattr(ant_cfg, "pure_velocity_reward_mode", False),
+            pure_raw_reward_mode=getattr(ant_cfg, "pure_raw_reward_mode", False),
             pure_vel_min_threshold=getattr(ant_cfg, "pure_vel_min_threshold", 0.0),
             pure_vel_start_return_ref=getattr(ant_cfg, "pure_vel_start_return_ref", 1000.0),
             pure_vel_end_return_ref=getattr(ant_cfg, "pure_vel_end_return_ref", 3000.0),
