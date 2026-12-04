@@ -61,6 +61,8 @@ brl:
   tau_s: 500.0
   initial_r_ref: 1000.0
   benchmark_r_ref: 8000.0
+  min_win_velocity: 0.05
+  r_ref_target_mult: 1.02
   window_k_w: 20
   alpha_eq: 11.108538136500245
   alpha_inst: 2.0
@@ -70,10 +72,12 @@ brl:
   balancer_lr: 0.0001623474814535934
   balancer_tau: 0.005
   balancer_noise_std: 0.02162573927601535
+  balancer_noise_std_end: 0.01
   tweaker_lr: 0.0002618707781007403
   beta_score: 1.0
   eta_viol: 1.6860981529771117
   beta_ent: 0.002297804285307939
+  beta_ent_end: 0.001
   warmup_episodes: 100
   brl_episodes: 2500
   total_episodes: 3000
@@ -86,12 +90,14 @@ humanoid_morph:
   healthy_z_range: [1.0, 2.0]
   max_action_capacity: 17
 run:
-  seeds: 10
+  seeds: 6
   seed_offset: 42
   episodes: 0
   max_steps: 1000
   device: cuda
-  eval_interval: 0
+  eval_interval: 25
   checkpoint_interval: 500
-  parallel_seeds: 10
+  parallel_seeds: 3
   gpu_mem_fraction: 0.0
+  arena_mode: true
+  arena_episodes_per_match: 1
