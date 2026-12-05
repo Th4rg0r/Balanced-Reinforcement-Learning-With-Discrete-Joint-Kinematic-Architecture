@@ -678,55 +678,93 @@ def evaluate_dog_benchmark_suite(
 
     import inspect
     results: Dict[str, Dict[str, float]] = {}
-    supports_ctx_kin = (
-        hasattr(agent, "set_episode_context")
-        and "limb_kinematics" in inspect.signature(agent.set_episode_context).parameters
+    has_set_ctx = hasattr(agent, "set_episode_context")
+    ctx_params = (
+        inspect.signature(agent.set_episode_context).parameters
+        if has_set_ctx
+        else {}
     )
+    supports_ctx_kin = "limb_kinematics" in ctx_params
+    supports_ctx_jr = "joint_ranges_rad" in ctx_params
     supports_act_kin = "limb_kinematics" in inspect.signature(agent.select_action).parameters
-    for name, spec in suite_specs.items():
-        obs, info = env.reset(options={"tweak_vector": spec["tweak"], "disabled_leg": spec.get("disabled_leg")})
-        morph_mask = info.get("morphology_mask", np.ones(agent.cfg.max_action_dim, dtype=np.float32))
-        if hasattr(agent, "set_episode_context"):
-            ctx_kwargs: Dict[str, Any] = {
-                "tweak_vector": info.get("perceived_tweak_vector", spec["tweak"]),
-                "action_mask": morph_mask,
+
+    saved_ctx = (
+        agent.current_context.copy() * 1000.0
+        if getattr(agent, "current_context", None) is not None
+        else None
+    )
+    saved_mask = (
+        agent.current_action_mask.copy()
+        if getattr(agent, "current_action_mask", None) is not None
+        else None
+    )
+    saved_kin = (
+        agent.current_limb_kinematics.copy()
+        if getattr(agent, "current_limb_kinematics", None) is not None
+        else None
+    )
+    saved_jr = getattr(agent, "_joint_ranges_rad", None)
+    if saved_jr is not None:
+        saved_jr = saved_jr.copy()
+
+    try:
+        for name, spec in suite_specs.items():
+            obs, info = env.reset(options={"tweak_vector": spec["tweak"], "disabled_leg": spec.get("disabled_leg")})
+            morph_mask = info.get("morphology_mask", np.ones(agent.cfg.max_action_dim, dtype=np.float32))
+            if has_set_ctx:
+                ctx_kwargs: Dict[str, Any] = {
+                    "tweak_vector": info.get("perceived_tweak_vector", spec["tweak"]),
+                    "action_mask": morph_mask,
+                }
+                if supports_ctx_kin:
+                    ctx_kwargs["limb_kinematics"] = info.get("limb_kinematics")
+                if supports_ctx_jr:
+                    ctx_kwargs["joint_ranges_rad"] = info.get("joint_ranges_rad")
+                agent.set_episode_context(**ctx_kwargs)
+
+            ep_return = 0.0
+            steps = 0
+            last_info = info
+            while steps < max_steps:
+                if supports_act_kin:
+                    action = agent.select_action(
+                        obs, deterministic=True, limb_kinematics=last_info.get("limb_kinematics")
+                    )
+                else:
+                    action = agent.select_action(obs, deterministic=True)
+                obs, reward, terminated, truncated, last_info = env.step(action)
+                ep_return += float(reward)
+                steps += 1
+                if terminated or truncated:
+                    break
+
+            brl_m = last_info.get("brl_metrics", {})
+            results[name] = {
+                "return": float(ep_return),
+                "steps": float(steps),
+                "x_velocity": float(brl_m.get("x_velocity", 0.0)),
+                "total_distance": float(brl_m.get("total_distance", 0.0)),
+            }
+            dist_val = float(brl_m.get("total_distance", 0.0))
+            vel_val = float(brl_m.get("x_velocity", 0.0))
+            suite_line = (
+                f"    * {name:<22}: Return = {ep_return:+7.2f} | Steps = {steps:4d}/{max_steps} | "
+                f"Dist = {dist_val:+6.2f}m | Vel = {vel_val:+6.3f} m/s"
+            )
+            if verbose:
+                print(suite_line, flush=True)
+            if log_fn is not None:
+                log_fn(suite_line)
+    finally:
+        if has_set_ctx and saved_ctx is not None:
+            restore_kwargs: Dict[str, Any] = {
+                "tweak_vector": saved_ctx,
+                "action_mask": saved_mask,
             }
             if supports_ctx_kin:
-                ctx_kwargs["limb_kinematics"] = info.get("limb_kinematics")
-            agent.set_episode_context(**ctx_kwargs)
-
-        ep_return = 0.0
-        steps = 0
-        last_info = info
-        while steps < max_steps:
-            if supports_act_kin:
-                action = agent.select_action(
-                    obs, deterministic=True, limb_kinematics=last_info.get("limb_kinematics")
-                )
-            else:
-                action = agent.select_action(obs, deterministic=True)
-            obs, reward, terminated, truncated, last_info = env.step(action)
-            ep_return += float(reward)
-            steps += 1
-            if terminated or truncated:
-                break
-
-        brl_m = last_info.get("brl_metrics", {})
-        results[name] = {
-            "return": float(ep_return),
-            "steps": float(steps),
-            "x_velocity": float(brl_m.get("x_velocity", 0.0)),
-            "total_distance": float(brl_m.get("total_distance", 0.0)),
-        }
-        dist_val = float(brl_m.get("total_distance", 0.0))
-        vel_val = float(brl_m.get("x_velocity", 0.0))
-        suite_line = (
-            f"    * {name:<22}: Return = {ep_return:+7.2f} | Steps = {steps:4d}/{max_steps} | "
-            f"Dist = {dist_val:+6.2f}m | Vel = {vel_val:+6.3f} m/s"
-        )
-        if verbose:
-            print(suite_line, flush=True)
-        if log_fn is not None:
-            log_fn(suite_line)
+                restore_kwargs["limb_kinematics"] = saved_kin
+            if supports_ctx_jr:
+                restore_kwargs["joint_ranges_rad"] = saved_jr
+            agent.set_episode_context(**restore_kwargs)
 
     return results

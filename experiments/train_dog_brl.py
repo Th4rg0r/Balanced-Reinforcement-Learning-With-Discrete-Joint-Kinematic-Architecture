@@ -77,7 +77,13 @@ def compute_composite_benchmark_score(
     bench_results: Dict[str, Dict[str, float]],
     objective_mode: str = "mixed",
 ) -> float:
-    """Computes scalar benchmark score from evaluate_dog_benchmark_suite output."""
+    """Computes scalar benchmark score from evaluate_dog_benchmark_suite output.
+
+    Args:
+        bench_results: Mapping from creature suite name to metrics dict.
+        objective_mode: 'mixed' (0.5 * Standard-Go1 + 0.5 * mean OOD),
+                        'standard' (Standard-Go1 only), or 'ood' (mean OOD only).
+    """
     std_key = "Standard-Go1"
     std_ret = float(bench_results.get(std_key, {}).get("return", 0.0))
     ood_keys = [k for k in bench_results.keys() if k != std_key]
@@ -179,7 +185,7 @@ def load_training_checkpoint(
     SystemConfig,
     Dict[str, Any],
 ]:
-    """Loads a saved Dog `.pt` checkpoint and returns instantiated objects."""
+    """Loads a saved Dog `.pt` checkpoint and returns instantiated `(agent, tweaker, balancer, cfg, payload)`."""
     ckpt_path = Path(path)
     payload: Dict[str, Any] = torch.load(
         ckpt_path, map_location=torch.device(device), weights_only=False
@@ -188,7 +194,6 @@ def load_training_checkpoint(
     la_cfg = replace(
         cfg.la_mcts,
         max_action_dim=cfg.dog_morph.max_action_capacity,
-        obs_dim=cfg.la_mcts.obs_dim,
     )
     cfg = replace(cfg, la_mcts=la_cfg)
 
@@ -198,6 +203,13 @@ def load_training_checkpoint(
 
     if "agent_state_dict" in payload:
         agent.load_state_dict(payload["agent_state_dict"])
+    agent.total_transitions_observed = max(
+        getattr(agent, "total_transitions_observed", 0),
+        int(payload.get("total_env_steps", 0)),
+    )
+    saved_diag = payload.get("agent_state_dict", {}).get("diagnostics", {})
+    if "exploration_progress" in saved_diag:
+        agent.set_exploration_progress(float(saved_diag["exploration_progress"]))
     if "tweaker_state_dict" in payload:
         tweaker.load_state_dict(payload["tweaker_state_dict"])
     if "tweaker_optimizer_state_dict" in payload:
@@ -213,6 +225,142 @@ def load_training_checkpoint(
             payload["balancer_critic_optimizer_state_dict"]
         )
     return agent, tweaker, balancer, cfg, payload
+
+
+def _restore_seed_state_from_payload(
+    payload: Dict[str, Any],
+    agent: LatentActionMCTSAgent,
+    tweaker: StochasticTweakerActorCritic,
+    balancer: DDPGBalancer,
+    orchestrator: BRLTrainingOrchestrator,
+    total_env_steps: int,
+) -> None:
+    """Restores agent, tweaker, balancer, and orchestrator state from a checkpoint payload."""
+    if "agent_state_dict" in payload:
+        agent.load_state_dict(payload["agent_state_dict"])
+    agent.total_transitions_observed = max(
+        getattr(agent, "total_transitions_observed", 0),
+        total_env_steps,
+    )
+    saved_diag = payload.get("agent_state_dict", {}).get("diagnostics", {})
+    if "exploration_progress" in saved_diag:
+        agent.set_exploration_progress(float(saved_diag["exploration_progress"]))
+    if "tweaker_state_dict" in payload:
+        tweaker.load_state_dict(payload["tweaker_state_dict"])
+    if "tweaker_optimizer_state_dict" in payload:
+        tweaker.optimizer.load_state_dict(payload["tweaker_optimizer_state_dict"])
+    if "balancer_state_dict" in payload:
+        balancer.load_state_dict(payload["balancer_state_dict"])
+    if "balancer_actor_optimizer_state_dict" in payload:
+        balancer.actor_optimizer.load_state_dict(payload["balancer_actor_optimizer_state_dict"])
+    if "balancer_critic_optimizer_state_dict" in payload:
+        balancer.critic_optimizer.load_state_dict(payload["balancer_critic_optimizer_state_dict"])
+
+    if "win_evaluator" in payload:
+        we_d = payload["win_evaluator"]
+        orchestrator.win_evaluator.ema_win_rate = float(
+            we_d.get("ema_win_rate", orchestrator.win_evaluator.ema_win_rate)
+        )
+        orchestrator.win_evaluator.r_ref = float(
+            we_d.get("r_ref", orchestrator.win_evaluator.r_ref)
+        )
+        orchestrator.win_evaluator.episodes_evaluated = int(
+            we_d.get("episodes_evaluated", orchestrator.win_evaluator.episodes_evaluated)
+        )
+
+    if "balancer_meta" in payload:
+        bm = payload["balancer_meta"]
+        if "last_limits" in bm:
+            balancer.last_limits = np.array(bm["last_limits"], dtype=np.float32)
+        if "last_budget" in bm:
+            balancer.last_budget = float(bm["last_budget"])
+        if "last_costs" in bm:
+            balancer.last_costs = np.array(bm["last_costs"], dtype=np.float32)
+        if "last_tweak" in bm:
+            balancer.last_tweak = np.array(bm["last_tweak"], dtype=np.float32)
+        if "recent_returns" in bm:
+            balancer.replay_buffer.recent_returns.extend(bm["recent_returns"])
+        if "recent_failures" in bm:
+            balancer.replay_buffer.recent_failures.extend(bm["recent_failures"])
+        if "recent_tweaks" in bm:
+            balancer.replay_buffer.recent_tweaks.extend(
+                [np.array(t, dtype=np.float32) for t in bm["recent_tweaks"]]
+            )
+        n_align = min(
+            len(balancer.replay_buffer.recent_tweaks),
+            len(balancer.replay_buffer.recent_failures),
+        )
+        if len(balancer.replay_buffer.recent_tweaks) != len(balancer.replay_buffer.recent_failures):
+            aligned_tweaks = list(balancer.replay_buffer.recent_tweaks)[-n_align:]
+            aligned_failures = list(balancer.replay_buffer.recent_failures)[-n_align:]
+            balancer.replay_buffer.recent_tweaks.clear()
+            balancer.replay_buffer.recent_failures.clear()
+            balancer.replay_buffer.recent_tweaks.extend(aligned_tweaks)
+            balancer.replay_buffer.recent_failures.extend(aligned_failures)
+
+
+def _find_resume_checkpoint(seed_ckpt_dir: Path) -> Optional[Path]:
+    """Finds the most recent resumable checkpoint in a per-seed checkpoint directory."""
+    latest_pt = seed_ckpt_dir / "latest_checkpoint.pt"
+    if latest_pt.exists():
+        return latest_pt
+    ep_ckpts = sorted(
+        seed_ckpt_dir.glob("checkpoint_ep_*.pt"),
+        key=lambda p: int(p.stem.split("_")[-1]) if p.stem.split("_")[-1].isdigit() else -1,
+    )
+    if ep_ckpts:
+        return ep_ckpts[-1]
+    if (seed_ckpt_dir / "final_model.pt").exists():
+        return seed_ckpt_dir / "final_model.pt"
+    if (seed_ckpt_dir / "best_model.pt").exists():
+        return seed_ckpt_dir / "best_model.pt"
+    return None
+
+
+def _build_dog_env_and_cfg(
+    cfg: SystemConfig,
+    episodes: int,
+    max_steps: int,
+) -> Tuple[MorphologicalDogBRLWrapper, SystemConfig]:
+    """Instantiates the Dog wrapper and resolves obs_dim / max_action_dim / BRL scaling."""
+    env = MorphologicalDogBRLWrapper(
+        max_episode_steps=max_steps,
+        healthy_z_range=cfg.dog_morph.healthy_z_range,
+        max_action_capacity=cfg.dog_morph.max_action_capacity,
+    )
+    env_obs_dim = int(env.observation_space.shape[0])
+
+    la_cfg = replace(
+        cfg.la_mcts,
+        obs_dim=env_obs_dim,
+        max_action_dim=cfg.dog_morph.max_action_capacity,
+    )
+
+    nominal_max_steps = cfg.dog_morph.max_episode_steps
+    step_scale = max_steps / float(nominal_max_steps) if nominal_max_steps > 0 else 1.0
+
+    brl_cfg = cfg.brl
+    if step_scale != 1.0:
+        brl_cfg = replace(
+            brl_cfg,
+            initial_r_ref=max(10.0, cfg.brl.initial_r_ref * step_scale),
+            benchmark_r_ref=max(50.0, cfg.brl.benchmark_r_ref * step_scale),
+            tau_s=max(10.0, cfg.brl.tau_s * step_scale),
+        )
+
+    if episodes < cfg.brl.total_episodes:
+        ep_ratio = episodes / float(cfg.brl.total_episodes)
+        scaled_warmup = max(2, int(round(cfg.brl.warmup_episodes * ep_ratio)))
+        scaled_brl = max(scaled_warmup + 1, int(round(cfg.brl.brl_episodes * ep_ratio)))
+        brl_cfg = replace(
+            brl_cfg,
+            warmup_episodes=scaled_warmup,
+            brl_episodes=scaled_brl,
+            total_episodes=episodes,
+        )
+
+    sys_cfg = replace(cfg, la_mcts=la_cfg, brl=brl_cfg)
+    return env, sys_cfg
 
 
 def run_single_seed(
@@ -277,41 +425,7 @@ def run_single_seed(
         print(f"  >>> QUADRUPED DOG SEED {seed_idx + 1}/{total_seeds} (Seed: {seed}) | {episodes} Episodes on {device}")
         print("=" * 80, flush=True)
 
-    la_cfg = replace(
-        cfg.la_mcts,
-        max_action_dim=cfg.dog_morph.max_action_capacity,
-    )
-
-    nominal_max_steps = cfg.dog_morph.max_episode_steps
-    step_scale = max_steps / float(nominal_max_steps) if nominal_max_steps > 0 else 1.0
-
-    brl_cfg = cfg.brl
-    if step_scale != 1.0:
-        brl_cfg = replace(
-            brl_cfg,
-            initial_r_ref=max(10.0, cfg.brl.initial_r_ref * step_scale),
-            benchmark_r_ref=max(50.0, cfg.brl.benchmark_r_ref * step_scale),
-            tau_s=max(10.0, cfg.brl.tau_s * step_scale),
-        )
-
-    if episodes < cfg.brl.total_episodes:
-        ep_ratio = episodes / float(cfg.brl.total_episodes)
-        scaled_warmup = max(2, int(round(cfg.brl.warmup_episodes * ep_ratio)))
-        scaled_brl = max(scaled_warmup + 1, int(round(cfg.brl.brl_episodes * ep_ratio)))
-        brl_cfg = replace(
-            brl_cfg,
-            warmup_episodes=scaled_warmup,
-            brl_episodes=scaled_brl,
-            total_episodes=episodes,
-        )
-
-    sys_cfg = replace(cfg, la_mcts=la_cfg, brl=brl_cfg)
-
-    env = MorphologicalDogBRLWrapper(
-        max_episode_steps=max_steps,
-        healthy_z_range=sys_cfg.dog_morph.healthy_z_range,
-        max_action_capacity=sys_cfg.dog_morph.max_action_capacity,
-    )
+    env, sys_cfg = _build_dog_env_and_cfg(cfg, episodes=episodes, max_steps=max_steps)
 
     agent = LatentActionMCTSAgent(config=sys_cfg.la_mcts, device=device)
     tweaker = StochasticTweakerActorCritic(config=sys_cfg.brl, device=device)
@@ -349,22 +463,7 @@ def run_single_seed(
     if resume and seed_ckpt_dir is not None:
         prog_f = seed_ckpt_dir / "progress.json"
         prev_prog = load_progress_metadata(prog_f)
-
-        ckpt_to_resume: Optional[Path] = None
-        latest_pt = seed_ckpt_dir / "latest_checkpoint.pt"
-        if latest_pt.exists():
-            ckpt_to_resume = latest_pt
-        else:
-            ep_ckpts = sorted(
-                seed_ckpt_dir.glob("checkpoint_ep_*.pt"),
-                key=lambda p: int(p.stem.split("_")[-1]) if p.stem.split("_")[-1].isdigit() else -1,
-            )
-            if ep_ckpts:
-                ckpt_to_resume = ep_ckpts[-1]
-            elif (seed_ckpt_dir / "final_model.pt").exists():
-                ckpt_to_resume = seed_ckpt_dir / "final_model.pt"
-            elif (seed_ckpt_dir / "best_model.pt").exists():
-                ckpt_to_resume = seed_ckpt_dir / "best_model.pt"
+        ckpt_to_resume = _find_resume_checkpoint(seed_ckpt_dir)
 
         if ckpt_to_resume is not None:
             is_resumed = True
@@ -379,52 +478,14 @@ def run_single_seed(
             if (seed_ckpt_dir / "best_model.pt").exists():
                 best_checkpoint_path = str(seed_ckpt_dir / "best_model.pt")
 
-            if "agent_state_dict" in payload:
-                agent.load_state_dict(payload["agent_state_dict"])
-            if "tweaker_state_dict" in payload:
-                tweaker.load_state_dict(payload["tweaker_state_dict"])
-            if "tweaker_optimizer_state_dict" in payload:
-                tweaker.optimizer.load_state_dict(payload["tweaker_optimizer_state_dict"])
-            if "balancer_state_dict" in payload:
-                balancer.load_state_dict(payload["balancer_state_dict"])
-            if "balancer_actor_optimizer_state_dict" in payload:
-                balancer.actor_optimizer.load_state_dict(payload["balancer_actor_optimizer_state_dict"])
-            if "balancer_critic_optimizer_state_dict" in payload:
-                balancer.critic_optimizer.load_state_dict(payload["balancer_critic_optimizer_state_dict"])
-
-            if "win_evaluator" in payload:
-                we_d = payload["win_evaluator"]
-                orchestrator.win_evaluator.ema_win_rate = float(we_d.get("ema_win_rate", orchestrator.win_evaluator.ema_win_rate))
-                orchestrator.win_evaluator.r_ref = float(we_d.get("r_ref", orchestrator.win_evaluator.r_ref))
-                orchestrator.win_evaluator.episodes_evaluated = int(we_d.get("episodes_evaluated", orchestrator.win_evaluator.episodes_evaluated))
-
-            if "balancer_meta" in payload:
-                bm = payload["balancer_meta"]
-                if "last_limits" in bm:
-                    balancer.last_limits = np.array(bm["last_limits"], dtype=np.float32)
-                if "last_budget" in bm:
-                    balancer.last_budget = float(bm["last_budget"])
-                if "last_costs" in bm:
-                    balancer.last_costs = np.array(bm["last_costs"], dtype=np.float32)
-                if "last_tweak" in bm:
-                    balancer.last_tweak = np.array(bm["last_tweak"], dtype=np.float32)
-                if "recent_returns" in bm:
-                    balancer.replay_buffer.recent_returns.extend(bm["recent_returns"])
-                if "recent_failures" in bm:
-                    balancer.replay_buffer.recent_failures.extend(bm["recent_failures"])
-                if "recent_tweaks" in bm:
-                    balancer.replay_buffer.recent_tweaks.extend(
-                        [np.array(t, dtype=np.float32) for t in bm["recent_tweaks"]]
-                    )
-                # Align recent_tweaks and recent_failures lengths if restoring from older checkpoints
-                n_align = min(len(balancer.replay_buffer.recent_tweaks), len(balancer.replay_buffer.recent_failures))
-                if len(balancer.replay_buffer.recent_tweaks) != len(balancer.replay_buffer.recent_failures):
-                    aligned_tweaks = list(balancer.replay_buffer.recent_tweaks)[-n_align:]
-                    aligned_failures = list(balancer.replay_buffer.recent_failures)[-n_align:]
-                    balancer.replay_buffer.recent_tweaks.clear()
-                    balancer.replay_buffer.recent_failures.clear()
-                    balancer.replay_buffer.recent_tweaks.extend(aligned_tweaks)
-                    balancer.replay_buffer.recent_failures.extend(aligned_failures)
+            _restore_seed_state_from_payload(
+                payload=payload,
+                agent=agent,
+                tweaker=tweaker,
+                balancer=balancer,
+                orchestrator=orchestrator,
+                total_env_steps=total_env_steps,
+            )
 
     start_ep = completed_episodes + 1
     if start_ep > episodes:
@@ -434,7 +495,11 @@ def run_single_seed(
         )
         log_line(skip_msg, to_console=True)
         env.close()
-        final_pt = str(seed_ckpt_dir / "final_model.pt") if (seed_ckpt_dir and (seed_ckpt_dir / "final_model.pt").exists()) else None
+        final_pt = (
+            str(seed_ckpt_dir / "final_model.pt")
+            if (seed_ckpt_dir and (seed_ckpt_dir / "final_model.pt").exists())
+            else None
+        )
         return {
             "seed": seed,
             "episodes": episode_logs,
@@ -483,7 +548,12 @@ def run_single_seed(
                 float(best_composite_score) if best_composite_score > float("-inf") else None
             ),
             "best_checkpoint_path": best_checkpoint_path,
-            "latest_checkpoint_path": latest_path or (str(seed_ckpt_dir / "latest_checkpoint.pt") if (seed_ckpt_dir / "latest_checkpoint.pt").exists() else None),
+            "latest_checkpoint_path": latest_path
+            or (
+                str(seed_ckpt_dir / "latest_checkpoint.pt")
+                if (seed_ckpt_dir / "latest_checkpoint.pt").exists()
+                else None
+            ),
             "step_milestones_reached": sorted(list(step_milestones_reached)),
             "last_ema_win_rate": float(orchestrator.win_evaluator.ema_win_rate),
             "last_r_ref": float(orchestrator.win_evaluator.r_ref),
@@ -500,11 +570,26 @@ def run_single_seed(
     for ep in range(start_ep, episodes + 1):
         ep_start_time = time.time()
 
+        def step_callback(cur_step: int, total_step_limit: int, cur_return: float) -> None:
+            if (
+                verbose
+                and not parallel_mode
+                and sys.stdout.isatty()
+                and (cur_step == 1 or cur_step % 25 == 0 or cur_step == total_step_limit)
+            ):
+                print(
+                    f"\r  -> [Dog Seed {seed_idx + 1}/{total_seeds} | Ep {ep:3d}/{episodes}] "
+                    f"Step {cur_step:4d}/{total_step_limit} | Return: {cur_return:+7.2f}...",
+                    end="",
+                    flush=True,
+                )
+
         prev_env_steps = total_env_steps
         summary = orchestrator.run_episode(
             episode_idx=ep,
             max_steps=max_steps,
             train_agent_every=train_every,
+            step_callback=step_callback if (verbose and not parallel_mode) else None,
         )
         episode_logs.append(summary)
         ep_steps = int(summary.get("steps", 0))
@@ -527,20 +612,49 @@ def run_single_seed(
         win_tag = "WIN " if summary["win_indicator"] else "LOSS"
         loss_val = summary.get("loss_total", 0.0)
         loss_str = f"{loss_val:5.2f}" if loss_val != 0.0 else "  N/A"
+        budget_val = summary.get("budget", 0.0)
+        tweak_val = summary.get("mean_tweak", 0.0)
+        r_ref_val = summary.get("r_ref", 0.0)
+        dist_val = float(summary.get("total_distance", 0.0))
+        vel_val = float(summary.get("x_velocity", 0.0))
 
-        line = (
-            f"[Dog Seed {seed:2d} ({seed_idx + 1}/{total_seeds}) | Ep {ep:4d}/{episodes} | {total_env_steps:7,d} steps] "
-            f"Ret: {summary['episode_return']:+6.1f} | WinRate: {summary['ema_win_rate']:4.1%} [{win_tag}] | "
-            f"Loss: {loss_str} | EpTime: {format_time_duration(ep_duration)} | ETA: {format_time_duration(seed_eta)}"
-        )
-        log_line(line, to_console=True)
+        if parallel_mode:
+            line = (
+                f"[Dog Seed {seed:2d} ({seed_idx + 1}/{total_seeds}) | Ep {ep:4d}/{episodes} | {total_env_steps:7,d} steps] "
+                f"Ret: {summary['episode_return']:+6.1f} | AgRet: {float(summary.get('agent_episode_return', 0.0)):+6.1f} | "
+                f"Dist: {dist_val:+5.2f}m | Vel: {vel_val:+5.2f} m/s | "
+                f"WinRate: {summary['ema_win_rate']:4.1%} [{win_tag}] | "
+                f"Loss: {loss_str} | EpTime: {format_time_duration(ep_duration)} | ETA: {format_time_duration(seed_eta)}"
+            )
+            log_line(line, to_console=True)
+        elif verbose:
+            line = (
+                f"\r[Dog Seed {seed_idx + 1}/{total_seeds} | Ep {ep:3d}/{episodes}] "
+                f"Steps: {summary['steps']:3d}/{max_steps} | "
+                f"Return: {summary['episode_return']:+6.1f} (R_ref: {r_ref_val:4.0f}) | "
+                f"AgRet: {float(summary.get('agent_episode_return', 0.0)):+6.1f} | "
+                f"Dist: {dist_val:+5.2f}m | Vel: {vel_val:+5.2f} m/s | "
+                f"WinRate: {summary['ema_win_rate']:4.1%} [{win_tag}] | "
+                f"Budget: {budget_val:5.0f} | "
+                f"Tweak: {tweak_val:4.1f} | "
+                f"Loss: {loss_str} | "
+                f"EpTime: {format_time_duration(ep_duration)} | "
+                f"SeedETA: {format_time_duration(seed_eta)}"
+            )
+            print(f"{line:<125}", flush=True)
+            log_line(line.lstrip("\r"), to_console=False)
 
-        # Check step milestones
         if step_milestones:
             for ms in step_milestones:
                 if ms not in step_milestones_reached and prev_env_steps < ms <= total_env_steps:
                     step_milestones_reached.add(ms)
-                    ms_label = f"{ms // 1_000_000}M" if ms >= 1_000_000 else f"{ms // 1_000}k" if ms >= 1000 else str(ms)
+                    ms_label = (
+                        f"{ms // 1_000_000}M"
+                        if ms >= 1_000_000
+                        else f"{ms // 1_000}k"
+                        if ms >= 1000
+                        else str(ms)
+                    )
                     ms_banner = (
                         f"\n{'=' * 80}\n"
                         f">>> [Dog Seed {seed} ({seed_idx + 1}/{total_seeds}) | Ep {ep}] "
@@ -575,6 +689,8 @@ def run_single_seed(
                         log_line(f"    [Checkpoint] Saved Step Milestone ({ms_label}) -> {ms_ckpt}", to_console=True)
 
         if ep % eval_interval == 0 or ep == episodes:
+            if verbose and not parallel_mode:
+                print(f"  --- [Dog Benchmark Evaluation @ Episode {ep}/{episodes}] ---", flush=True)
             eval_suite = evaluate_dog_benchmark_suite(
                 agent=agent,
                 env=env,
@@ -584,8 +700,10 @@ def run_single_seed(
             )
             benchmark_evals[ep] = eval_suite
             cur_comp_score = compute_composite_benchmark_score(eval_suite)
+            is_new_best = False
             if seed_ckpt_dir is not None and cur_comp_score >= best_composite_score:
                 best_composite_score = cur_comp_score
+                is_new_best = True
                 best_ckpt = save_training_checkpoint(
                     path=seed_ckpt_dir / "best_model.pt",
                     seed=seed,
@@ -600,10 +718,83 @@ def run_single_seed(
                     composite_score=cur_comp_score,
                 )
                 best_checkpoint_path = str(best_ckpt)
+                if verbose and not parallel_mode:
+                    print(
+                        f"    [Checkpoint] New best composite score ({cur_comp_score:+.2f}) -> {best_ckpt}",
+                        flush=True,
+                    )
+            if verbose and not parallel_mode:
+                print("  " + "-" * 50, flush=True)
 
-        latest_path_str = None
-        if seed_ckpt_dir is not None:
-            latest_ckpt = save_training_checkpoint(
+            if parallel_mode:
+                std_k = "Standard-Go1"
+                std_r = eval_suite.get(std_k, {}).get("return", 0.0)
+                ood_ks = [k for k in eval_suite.keys() if k != std_k]
+                ood_r = float(np.mean([eval_suite[k]["return"] for k in ood_ks])) if ood_ks else std_r
+                best_tag = " [★ NEW BEST]" if is_new_best else ""
+                eval_line = (
+                    f">>> [Dog Seed {seed:2d} ({seed_idx + 1}/{total_seeds}) | Eval @ Ep {ep:4d} ({total_env_steps:7,d} steps)] "
+                    f"Score: {cur_comp_score:+6.2f} | Std-Go1: {std_r:+6.1f} | OOD: {ood_r:+6.1f}{best_tag}"
+                )
+                log_line(eval_line, to_console=True)
+
+            if eval_callback is not None:
+                elapsed_now = max(1e-6, time.time() - seed_start_time)
+                peak_mb_now = (
+                    float(torch.cuda.max_memory_allocated() / (1024.0**2))
+                    if use_cuda
+                    else 0.0
+                )
+                telemetry = {
+                    "episode": ep,
+                    "total_env_steps": total_env_steps,
+                    "elapsed_sec": elapsed_now,
+                    "sec_per_step": elapsed_now / max(1, total_env_steps),
+                    "param_count": param_count,
+                    "peak_gpu_mem_mb": peak_mb_now,
+                    "ema_win_rate": orchestrator.win_evaluator.ema_win_rate,
+                }
+                if eval_callback(ep, benchmark_evals[ep], telemetry):
+                    pruned = True
+                    break
+
+        if (
+            seed_ckpt_dir is not None
+            and checkpoint_interval > 0
+            and ep % checkpoint_interval == 0
+            and ep < episodes
+        ):
+            latest_bench = benchmark_evals.get(ep)
+            latest_comp = (
+                compute_composite_benchmark_score(latest_bench)
+                if latest_bench is not None
+                else None
+            )
+            ep_ckpt = save_training_checkpoint(
+                path=seed_ckpt_dir / f"checkpoint_ep_{ep:04d}.pt",
+                seed=seed,
+                episode=ep,
+                total_env_steps=total_env_steps,
+                cfg=sys_cfg,
+                agent=agent,
+                tweaker=tweaker,
+                balancer=balancer,
+                orchestrator=orchestrator,
+                benchmark_metrics=latest_bench,
+                composite_score=latest_comp,
+            )
+            periodic_checkpoint_paths.append(str(ep_ckpt))
+            log_line(f"  [Checkpoint] Saved milestone checkpoint -> {ep_ckpt}", to_console=not parallel_mode)
+
+        latest_ckpt_str: Optional[str] = None
+        if seed_ckpt_dir is not None and (ep % eval_interval == 0 or ep % 50 == 0 or ep == episodes):
+            lat_bench = benchmark_evals.get(ep)
+            lat_comp = (
+                compute_composite_benchmark_score(lat_bench)
+                if lat_bench is not None
+                else None
+            )
+            lat_ckpt = save_training_checkpoint(
                 path=seed_ckpt_dir / "latest_checkpoint.pt",
                 seed=seed,
                 episode=ep,
@@ -613,28 +804,12 @@ def run_single_seed(
                 tweaker=tweaker,
                 balancer=balancer,
                 orchestrator=orchestrator,
-                benchmark_metrics=benchmark_evals.get(ep),
-                composite_score=best_composite_score if best_composite_score > float("-inf") else None,
+                benchmark_metrics=lat_bench,
+                composite_score=lat_comp,
             )
-            latest_path_str = str(latest_ckpt)
+            latest_ckpt_str = str(lat_ckpt)
 
-            if checkpoint_interval > 0 and (ep % checkpoint_interval == 0 or ep == episodes):
-                ep_ckpt = save_training_checkpoint(
-                    path=seed_ckpt_dir / f"checkpoint_ep_{ep:05d}.pt",
-                    seed=seed,
-                    episode=ep,
-                    total_env_steps=total_env_steps,
-                    cfg=sys_cfg,
-                    agent=agent,
-                    tweaker=tweaker,
-                    balancer=balancer,
-                    orchestrator=orchestrator,
-                    benchmark_metrics=benchmark_evals.get(ep),
-                    composite_score=best_composite_score if best_composite_score > float("-inf") else None,
-                )
-                periodic_checkpoint_paths.append(str(ep_ckpt))
-
-        _save_current_progress(ep, latest_path_str)
+        _save_current_progress(curr_ep=ep, latest_path=latest_ckpt_str)
 
         if jsonl_path is not None:
             try:
@@ -644,8 +819,9 @@ def run_single_seed(
                     "steps": ep_steps,
                     "total_env_steps": total_env_steps,
                     "return": float(summary.get("episode_return", 0.0)),
-                    "total_distance": float(summary.get("total_distance", 0.0)),
-                    "x_velocity": float(summary.get("x_velocity", 0.0)),
+                    "agent_return": float(summary.get("agent_episode_return", 0.0)),
+                    "total_distance": dist_val,
+                    "x_velocity": vel_val,
                     "ema_win_rate": float(summary.get("ema_win_rate", 0.0)),
                     "win": bool(summary.get("win_indicator", False)),
                     "r_ref": float(summary.get("r_ref", 0.0)),
@@ -658,40 +834,87 @@ def run_single_seed(
             except Exception:
                 pass
 
-    total_wall_sec = time.time() - seed_start_time
-    sec_per_step = total_wall_sec / max(1, total_env_steps)
-    peak_gpu_mb = (
-        torch.cuda.max_memory_allocated() / (1024.0**2) if use_cuda else 0.0
-    )
-
     if seed_ckpt_dir is not None:
+        last_ep = ep if "ep" in locals() else completed_episodes
+        final_bench = benchmark_evals.get(last_ep)
+        final_comp = (
+            compute_composite_benchmark_score(final_bench)
+            if final_bench is not None
+            else None
+        )
         final_ckpt = save_training_checkpoint(
             path=seed_ckpt_dir / "final_model.pt",
             seed=seed,
-            episode=episodes,
+            episode=last_ep,
             total_env_steps=total_env_steps,
             cfg=sys_cfg,
             agent=agent,
             tweaker=tweaker,
             balancer=balancer,
             orchestrator=orchestrator,
-            benchmark_metrics=benchmark_evals.get(episodes),
-            composite_score=best_composite_score if best_composite_score > float("-inf") else None,
+            benchmark_metrics=final_bench,
+            composite_score=final_comp,
         )
         final_checkpoint_path = str(final_ckpt)
-        _save_current_progress(episodes, final_checkpoint_path)
+        latest_ckpt = save_training_checkpoint(
+            path=seed_ckpt_dir / "latest_checkpoint.pt",
+            seed=seed,
+            episode=last_ep,
+            total_env_steps=total_env_steps,
+            cfg=sys_cfg,
+            agent=agent,
+            tweaker=tweaker,
+            balancer=balancer,
+            orchestrator=orchestrator,
+            benchmark_metrics=final_bench,
+            composite_score=final_comp,
+        )
+        if best_checkpoint_path is None:
+            best_ckpt = save_training_checkpoint(
+                path=seed_ckpt_dir / "best_model.pt",
+                seed=seed,
+                episode=last_ep,
+                total_env_steps=total_env_steps,
+                cfg=sys_cfg,
+                agent=agent,
+                tweaker=tweaker,
+                balancer=balancer,
+                orchestrator=orchestrator,
+                benchmark_metrics=final_bench,
+                composite_score=final_comp,
+            )
+            best_checkpoint_path = str(best_ckpt)
+        _save_current_progress(curr_ep=last_ep, latest_path=str(latest_ckpt))
 
     env.close()
+    total_wall_sec = max(1e-6, time.time() - seed_start_time)
+    peak_gpu_mem_mb = (
+        float(torch.cuda.max_memory_allocated() / (1024.0**2))
+        if use_cuda
+        else 0.0
+    )
+
+    if verbose:
+        total_seed_dur = format_time_duration(total_wall_sec)
+        finish_msg = (
+            f"\n>>> Dog Seed {seed_idx + 1}/{total_seeds} (Seed {seed}) finished in {total_seed_dur}! "
+            f"Final EMA Win Rate: {orchestrator.win_evaluator.ema_win_rate:.1%}"
+        )
+        log_line(finish_msg, to_console=True)
+        if final_checkpoint_path is not None:
+            log_line(f"    Final Model : {final_checkpoint_path}", to_console=True)
+            log_line(f"    Best Model  : {best_checkpoint_path}\n", to_console=True)
+
     return {
         "seed": seed,
         "episodes": episode_logs,
         "benchmarks": benchmark_evals,
         "final_ema_win_rate": orchestrator.win_evaluator.ema_win_rate,
         "param_count": param_count,
-        "peak_gpu_mem_mb": peak_gpu_mb,
+        "peak_gpu_mem_mb": peak_gpu_mem_mb,
         "total_env_steps": total_env_steps,
         "total_wall_sec": total_wall_sec,
-        "sec_per_step": sec_per_step,
+        "sec_per_step": total_wall_sec / max(1, total_env_steps),
         "pruned": pruned,
         "mem_exceeded": mem_exceeded,
         "best_composite_score": (
@@ -701,11 +924,663 @@ def run_single_seed(
         "final_checkpoint_path": final_checkpoint_path,
         "periodic_checkpoint_paths": periodic_checkpoint_paths,
         "milestone_checkpoint_paths": milestone_checkpoint_paths,
-        "completed_episodes": episodes,
+        "completed_episodes": ep if "ep" in locals() else completed_episodes,
         "target_episodes": episodes,
         "is_resumed": is_resumed,
         "resume_count": resume_count,
     }
+
+
+def generate_arena_phase_schedule(
+    seeds: List[int],
+) -> List[List[Tuple[int, Optional[int]]]]:
+    """Generates a complete 1-factorization round-robin Phase schedule over `seeds`."""
+    seed_list = [int(s) for s in seeds]
+    n = len(seed_list)
+    if n <= 1:
+        return [[(seed_list[0], None)]] if n == 1 else []
+
+    if n == 4:
+        s0, s1, s2, s3 = seed_list
+        undirected_matchings: List[List[Tuple[int, Optional[int]]]] = [
+            [(s0, s2), (s1, s3)],
+            [(s0, s3), (s1, s2)],
+            [(s0, s1), (s2, s3)],
+        ]
+    else:
+        items: List[Optional[int]] = list(seed_list)
+        if n % 2 == 1:
+            items.append(None)
+        m = len(items)
+        half = m // 2
+        fixed = items[0]
+        rot = items[1:]
+        undirected_matchings = []
+        for _ in range(m - 1):
+            ring = [fixed] + rot
+            matching: List[Tuple[int, Optional[int]]] = []
+            for i in range(half):
+                a = ring[i]
+                b = ring[m - 1 - i]
+                if a is None and b is not None:
+                    matching.append((b, None))
+                elif a is not None:
+                    matching.append((a, b))
+            undirected_matchings.append(matching)
+            rot = [rot[-1]] + rot[:-1]
+
+    phase_rounds: List[List[Tuple[int, Optional[int]]]] = []
+    for matching in undirected_matchings:
+        forward_round: List[Tuple[int, Optional[int]]] = []
+        reverse_round: List[Tuple[int, Optional[int]]] = []
+        for a, b in matching:
+            forward_round.append((a, b))
+            if b is not None:
+                reverse_round.append((b, a))
+            else:
+                reverse_round.append((a, None))
+        phase_rounds.append(forward_round)
+        phase_rounds.append(reverse_round)
+
+    return phase_rounds
+
+
+def run_arena_training(
+    seeds: List[int],
+    cfg: SystemConfig,
+    episodes: int,
+    max_steps: int,
+    eval_interval: int,
+    device: str = "cpu",
+    verbose: bool = True,
+    checkpoint_dir: Optional[str | Path] = None,
+    checkpoint_interval: int = 0,
+    resume: bool = False,
+    step_milestones: Optional[List[int]] = None,
+    log_dir: Optional[str | Path] = None,
+    arena_episodes_per_match: int = 1,
+) -> List[Dict[str, Any]]:
+    """Runs multi-seed Arena Mode co-training for Dog in phase-permuted actor/disciple rounds."""
+    total_seeds = len(seeds)
+    if total_seeds == 0:
+        return []
+    set_global_seed(seeds[0])
+
+    use_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
+    if use_cuda:
+        torch.cuda.reset_peak_memory_stats()
+
+    log_root = Path(log_dir) if log_dir is not None else None
+    if log_root is not None:
+        log_root.mkdir(parents=True, exist_ok=True)
+
+    seed_states: Dict[int, Dict[str, Any]] = {}
+    sys_cfg: Optional[SystemConfig] = None
+    for s_idx, seed in enumerate(seeds):
+        set_global_seed(seed)
+        env, seed_sys_cfg = _build_dog_env_and_cfg(cfg, episodes=episodes, max_steps=max_steps)
+        sys_cfg = seed_sys_cfg
+        agent = LatentActionMCTSAgent(config=seed_sys_cfg.la_mcts, device=device)
+        tweaker = StochasticTweakerActorCritic(config=seed_sys_cfg.brl, device=device)
+        balancer = DDPGBalancer(config=seed_sys_cfg.brl, device=device)
+        param_count = count_agent_parameters(agent, tweaker, balancer)
+        orchestrator = BRLTrainingOrchestrator(
+            env=env,
+            agent=agent,
+            tweaker=tweaker,
+            balancer=balancer,
+            config=seed_sys_cfg,
+        )
+        seed_ckpt_dir: Optional[Path] = None
+        if checkpoint_dir is not None:
+            seed_ckpt_dir = Path(checkpoint_dir) / f"seed_{seed}"
+            seed_ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+        log_path = (log_root / f"seed_{seed}.log") if log_root is not None else None
+        jsonl_path = (log_root / f"seed_{seed}_progress.jsonl") if log_root is not None else None
+
+        st: Dict[str, Any] = {
+            "seed": seed,
+            "seed_idx": s_idx,
+            "env": env,
+            "agent": agent,
+            "tweaker": tweaker,
+            "balancer": balancer,
+            "orchestrator": orchestrator,
+            "param_count": param_count,
+            "seed_ckpt_dir": seed_ckpt_dir,
+            "log_path": log_path,
+            "jsonl_path": jsonl_path,
+            "episode_logs": [],
+            "benchmark_evals": {},
+            "completed_episodes": 0,
+            "total_env_steps": 0,
+            "resume_count": 0,
+            "is_resumed": False,
+            "step_milestones_reached": set(),
+            "periodic_checkpoint_paths": [],
+            "milestone_checkpoint_paths": {},
+            "best_composite_score": float("-inf"),
+            "best_checkpoint_path": None,
+            "final_checkpoint_path": None,
+            "start_time": time.time(),
+            "start_ep": 1,
+        }
+
+        if resume and seed_ckpt_dir is not None:
+            prog_f = seed_ckpt_dir / "progress.json"
+            prev_prog = load_progress_metadata(prog_f)
+            ckpt_to_resume = _find_resume_checkpoint(seed_ckpt_dir)
+
+            if ckpt_to_resume is not None:
+                st["is_resumed"] = True
+                st["resume_count"] = int(prev_prog.get("resume_count", 0)) + 1
+                st["step_milestones_reached"] = set(prev_prog.get("step_milestones_reached", []))
+                _, _, _, _, payload = load_training_checkpoint(ckpt_to_resume, device=device)
+                st["completed_episodes"] = int(payload.get("episode", 0))
+                st["total_env_steps"] = int(payload.get("total_env_steps", 0))
+                st["start_ep"] = st["completed_episodes"] + 1
+                if payload.get("composite_score") is not None:
+                    st["best_composite_score"] = float(payload["composite_score"])
+                if (seed_ckpt_dir / "best_model.pt").exists():
+                    st["best_checkpoint_path"] = str(seed_ckpt_dir / "best_model.pt")
+                _restore_seed_state_from_payload(
+                    payload=payload,
+                    agent=agent,
+                    tweaker=tweaker,
+                    balancer=balancer,
+                    orchestrator=orchestrator,
+                    total_env_steps=st["total_env_steps"],
+                )
+
+        seed_states[seed] = st
+
+    assert sys_cfg is not None
+    train_every = (
+        int(sys_cfg.la_mcts.train_every_steps)
+        if int(sys_cfg.la_mcts.train_every_steps) > 0
+        else max(1, max_steps // 2)
+    )
+
+    def _log_seed(st: Dict[str, Any], msg: str, to_console: bool = True) -> None:
+        lp: Optional[Path] = st["log_path"]
+        if lp is not None:
+            try:
+                with lp.open("a", encoding="utf-8") as f:
+                    ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+                    f.write(f"[{ts}] {msg}\n")
+            except Exception:
+                pass
+        if to_console and verbose:
+            sys.stdout.write(msg + "\n")
+            sys.stdout.flush()
+
+    def _record_seed_episode_post(
+        st: Dict[str, Any],
+        summary: Dict[str, Any],
+        ep_duration: float,
+        role_label: str,
+        partner_seed: Optional[int],
+        phase_idx: int,
+        round_idx: int,
+    ) -> None:
+        seed = st["seed"]
+        s_idx = st["seed_idx"]
+        ep = int(st["completed_episodes"])
+        prev_env_steps = int(st["total_env_steps"])
+        ep_steps = int(summary.get("steps", 0))
+        total_env_steps = prev_env_steps + ep_steps
+        st["total_env_steps"] = total_env_steps
+        st["episode_logs"].append(summary)
+
+        session_elapsed = max(1e-6, time.time() - float(st["start_time"]))
+        session_eps_done = max(1, ep - int(st["start_ep"]) + 1)
+        avg_ep_duration = session_elapsed / session_eps_done
+        seed_eta = max(0, episodes - ep) * avg_ep_duration
+
+        win_tag = "WIN " if summary["win_indicator"] else "LOSS"
+        loss_val = summary.get("loss_total", 0.0)
+        loss_str = f"{loss_val:5.2f}" if loss_val != 0.0 else "  N/A"
+        dist_val = float(summary.get("total_distance", 0.0))
+        vel_val = float(summary.get("x_velocity", 0.0))
+
+        line = (
+            f"[Dog Arena P{phase_idx}R{round_idx} | Seed {seed:2d} ({s_idx + 1}/{total_seeds}) {role_label:<18} | "
+            f"Ep {ep:4d}/{episodes} | {total_env_steps:7,d} steps] "
+            f"Ret: {summary['episode_return']:+6.1f} | AgRet: {float(summary.get('agent_episode_return', 0.0)):+6.1f} | "
+            f"Dist: {dist_val:+5.2f}m | Vel: {vel_val:+5.2f} m/s | "
+            f"WinRate: {summary['ema_win_rate']:4.1%} [{win_tag}] | "
+            f"Loss: {loss_str} | EpTime: {format_time_duration(ep_duration)} | ETA: {format_time_duration(seed_eta)}"
+        )
+        _log_seed(st, line, to_console=True)
+
+        seed_ckpt_dir: Optional[Path] = st["seed_ckpt_dir"]
+        env: MorphologicalDogBRLWrapper = st["env"]
+        agent: LatentActionMCTSAgent = st["agent"]
+        tweaker: StochasticTweakerActorCritic = st["tweaker"]
+        balancer: DDPGBalancer = st["balancer"]
+        orchestrator: BRLTrainingOrchestrator = st["orchestrator"]
+
+        if step_milestones:
+            for ms in step_milestones:
+                if ms not in st["step_milestones_reached"] and prev_env_steps < ms <= total_env_steps:
+                    st["step_milestones_reached"].add(ms)
+                    ms_label = (
+                        f"{ms // 1_000_000}M"
+                        if ms >= 1_000_000
+                        else f"{ms // 1_000}k"
+                        if ms >= 1000
+                        else str(ms)
+                    )
+                    ms_bench = evaluate_dog_benchmark_suite(
+                        agent=agent,
+                        env=env,
+                        max_steps=max_steps,
+                        verbose=False,
+                        log_fn=lambda s: _log_seed(st, s, to_console=False),
+                    )
+                    ms_score = compute_composite_benchmark_score(ms_bench)
+                    st["benchmark_evals"][ep] = ms_bench
+                    if seed_ckpt_dir is not None:
+                        ms_ckpt = save_training_checkpoint(
+                            path=seed_ckpt_dir / f"checkpoint_step_{ms_label}.pt",
+                            seed=seed,
+                            episode=ep,
+                            total_env_steps=total_env_steps,
+                            cfg=sys_cfg,
+                            agent=agent,
+                            tweaker=tweaker,
+                            balancer=balancer,
+                            orchestrator=orchestrator,
+                            benchmark_metrics=ms_bench,
+                            composite_score=ms_score,
+                        )
+                        st["milestone_checkpoint_paths"][str(ms)] = str(ms_ckpt)
+                        _log_seed(
+                            st,
+                            f"    [Checkpoint] Saved Step Milestone ({ms_label}) -> {ms_ckpt}",
+                            to_console=True,
+                        )
+
+        if ep % eval_interval == 0 or ep == episodes:
+            eval_suite = evaluate_dog_benchmark_suite(
+                agent=agent,
+                env=env,
+                max_steps=max_steps,
+                verbose=False,
+                log_fn=lambda s: _log_seed(st, s, to_console=False),
+            )
+            st["benchmark_evals"][ep] = eval_suite
+            cur_comp_score = compute_composite_benchmark_score(eval_suite)
+            is_new_best = False
+            if seed_ckpt_dir is not None and cur_comp_score >= float(st["best_composite_score"]):
+                st["best_composite_score"] = cur_comp_score
+                is_new_best = True
+                best_ckpt = save_training_checkpoint(
+                    path=seed_ckpt_dir / "best_model.pt",
+                    seed=seed,
+                    episode=ep,
+                    total_env_steps=total_env_steps,
+                    cfg=sys_cfg,
+                    agent=agent,
+                    tweaker=tweaker,
+                    balancer=balancer,
+                    orchestrator=orchestrator,
+                    benchmark_metrics=eval_suite,
+                    composite_score=cur_comp_score,
+                )
+                st["best_checkpoint_path"] = str(best_ckpt)
+            std_k = "Standard-Go1"
+            std_r = eval_suite.get(std_k, {}).get("return", 0.0)
+            ood_ks = [k for k in eval_suite.keys() if k != std_k]
+            ood_r = float(np.mean([eval_suite[k]["return"] for k in ood_ks])) if ood_ks else std_r
+            best_tag = " [★ NEW BEST]" if is_new_best else ""
+            eval_line = (
+                f">>> [Dog Seed {seed:2d} ({s_idx + 1}/{total_seeds}) | Eval @ Ep {ep:4d} ({total_env_steps:7,d} steps)] "
+                f"Score: {cur_comp_score:+6.2f} | Std-Go1: {std_r:+6.1f} | OOD: {ood_r:+6.1f}{best_tag}"
+            )
+            _log_seed(st, eval_line, to_console=True)
+
+        if (
+            seed_ckpt_dir is not None
+            and checkpoint_interval > 0
+            and ep % checkpoint_interval == 0
+            and ep < episodes
+        ):
+            latest_bench = st["benchmark_evals"].get(ep)
+            latest_comp = (
+                compute_composite_benchmark_score(latest_bench)
+                if latest_bench is not None
+                else None
+            )
+            ep_ckpt = save_training_checkpoint(
+                path=seed_ckpt_dir / f"checkpoint_ep_{ep:04d}.pt",
+                seed=seed,
+                episode=ep,
+                total_env_steps=total_env_steps,
+                cfg=sys_cfg,
+                agent=agent,
+                tweaker=tweaker,
+                balancer=balancer,
+                orchestrator=orchestrator,
+                benchmark_metrics=latest_bench,
+                composite_score=latest_comp,
+            )
+            st["periodic_checkpoint_paths"].append(str(ep_ckpt))
+
+        latest_ckpt_str: Optional[str] = None
+        if seed_ckpt_dir is not None and (ep % eval_interval == 0 or ep % 50 == 0 or ep == episodes):
+            lat_bench = st["benchmark_evals"].get(ep)
+            lat_comp = (
+                compute_composite_benchmark_score(lat_bench)
+                if lat_bench is not None
+                else None
+            )
+            lat_ckpt = save_training_checkpoint(
+                path=seed_ckpt_dir / "latest_checkpoint.pt",
+                seed=seed,
+                episode=ep,
+                total_env_steps=total_env_steps,
+                cfg=sys_cfg,
+                agent=agent,
+                tweaker=tweaker,
+                balancer=balancer,
+                orchestrator=orchestrator,
+                benchmark_metrics=lat_bench,
+                composite_score=lat_comp,
+            )
+            latest_ckpt_str = str(lat_ckpt)
+
+        if seed_ckpt_dir is not None:
+            meta = {
+                "seed": int(seed),
+                "completed_episodes": int(ep),
+                "target_episodes": int(episodes),
+                "remaining_episodes": max(0, int(episodes - ep)),
+                "total_env_steps": int(total_env_steps),
+                "is_resumed": bool(st["is_resumed"]),
+                "resume_count": int(st["resume_count"]),
+                "best_composite_score": (
+                    float(st["best_composite_score"])
+                    if float(st["best_composite_score"]) > float("-inf")
+                    else None
+                ),
+                "best_checkpoint_path": st["best_checkpoint_path"],
+                "latest_checkpoint_path": latest_ckpt_str
+                or (
+                    str(seed_ckpt_dir / "latest_checkpoint.pt")
+                    if (seed_ckpt_dir / "latest_checkpoint.pt").exists()
+                    else None
+                ),
+                "step_milestones_reached": sorted(list(st["step_milestones_reached"])),
+                "last_ema_win_rate": float(orchestrator.win_evaluator.ema_win_rate),
+                "last_r_ref": float(orchestrator.win_evaluator.r_ref),
+                "last_arena_role": summary.get("role", "actor"),
+                "last_arena_partner_seed": partner_seed,
+                "last_arena_phase": phase_idx,
+                "last_arena_round": round_idx,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            save_progress_metadata(seed_ckpt_dir / "progress.json", meta)
+
+        jp: Optional[Path] = st["jsonl_path"]
+        if jp is not None:
+            try:
+                rec = {
+                    "seed": seed,
+                    "episode": ep,
+                    "role": summary.get("role", "actor"),
+                    "partner_seed": partner_seed,
+                    "arena_phase": phase_idx,
+                    "arena_round": round_idx,
+                    "steps": ep_steps,
+                    "total_env_steps": total_env_steps,
+                    "return": float(summary.get("episode_return", 0.0)),
+                    "agent_return": float(summary.get("agent_episode_return", 0.0)),
+                    "total_distance": dist_val,
+                    "x_velocity": vel_val,
+                    "ema_win_rate": float(summary.get("ema_win_rate", 0.0)),
+                    "win": bool(summary.get("win_indicator", False)),
+                    "r_ref": float(summary.get("r_ref", 0.0)),
+                    "budget": float(summary.get("budget", 0.0)),
+                    "loss_total": float(summary.get("loss_total", 0.0)),
+                    "ep_duration": float(ep_duration),
+                }
+                with jp.open("a", encoding="utf-8") as jf:
+                    jf.write(json.dumps(rec) + "\n")
+            except Exception:
+                pass
+
+    phase_schedule = generate_arena_phase_schedule(seeds)
+    eps_per_match = max(1, int(arena_episodes_per_match))
+    phase_idx = 0
+
+    while any(int(st["completed_episodes"]) < episodes for st in seed_states.values()):
+        phase_idx += 1
+        for round_idx, round_pairs in enumerate(phase_schedule, start=1):
+            if all(int(st["completed_episodes"]) >= episodes for st in seed_states.values()):
+                break
+            for _ in range(eps_per_match):
+                if all(int(st["completed_episodes"]) >= episodes for st in seed_states.values()):
+                    break
+                for actor_seed, disciple_seed in round_pairs:
+                    actor_st = seed_states[actor_seed]
+                    disc_st = seed_states[disciple_seed] if disciple_seed is not None else None
+
+                    actor_needed = int(actor_st["completed_episodes"]) < episodes
+                    disc_needed = (
+                        disc_st is not None and int(disc_st["completed_episodes"]) < episodes
+                    )
+                    if not actor_needed and not disc_needed:
+                        continue
+
+                    if actor_needed and disc_needed and disc_st is not None:
+                        ep_start_t = time.time()
+                        next_actor_ep = int(actor_st["completed_episodes"]) + 1
+                        next_disc_ep = int(disc_st["completed_episodes"]) + 1
+                        summary = actor_st["orchestrator"].run_episode(
+                            episode_idx=next_actor_ep,
+                            max_steps=max_steps,
+                            train_agent_every=train_every,
+                            disciple_orchestrator=disc_st["orchestrator"],
+                            disciple_episode_idx=next_disc_ep,
+                        )
+                        ep_dur = time.time() - ep_start_t
+                        disc_summary = summary.pop("disciple_summary", None)
+                        summary["partner_seed"] = disciple_seed
+                        summary["arena_phase"] = phase_idx
+                        summary["arena_round"] = round_idx
+
+                        actor_st["completed_episodes"] = next_actor_ep
+                        _record_seed_episode_post(
+                            actor_st,
+                            summary=summary,
+                            ep_duration=ep_dur,
+                            role_label=f"[ACTOR->Disc {disciple_seed}]",
+                            partner_seed=disciple_seed,
+                            phase_idx=phase_idx,
+                            round_idx=round_idx,
+                        )
+
+                        if disc_summary is not None:
+                            disc_summary["partner_seed"] = actor_seed
+                            disc_summary["arena_phase"] = phase_idx
+                            disc_summary["arena_round"] = round_idx
+                            disc_st["completed_episodes"] = next_disc_ep
+                            _record_seed_episode_post(
+                                disc_st,
+                                summary=disc_summary,
+                                ep_duration=ep_dur,
+                                role_label=f"[DISC<-Actor {actor_seed}]",
+                                partner_seed=actor_seed,
+                                phase_idx=phase_idx,
+                                round_idx=round_idx,
+                            )
+                    elif actor_needed:
+                        ep_start_t = time.time()
+                        next_actor_ep = int(actor_st["completed_episodes"]) + 1
+                        summary = actor_st["orchestrator"].run_episode(
+                            episode_idx=next_actor_ep,
+                            max_steps=max_steps,
+                            train_agent_every=train_every,
+                        )
+                        ep_dur = time.time() - ep_start_t
+                        summary["partner_seed"] = None
+                        summary["arena_phase"] = phase_idx
+                        summary["arena_round"] = round_idx
+                        actor_st["completed_episodes"] = next_actor_ep
+                        _record_seed_episode_post(
+                            actor_st,
+                            summary=summary,
+                            ep_duration=ep_dur,
+                            role_label="[ACTOR (Solo)]",
+                            partner_seed=None,
+                            phase_idx=phase_idx,
+                            round_idx=round_idx,
+                        )
+                    elif disc_needed and disc_st is not None:
+                        ep_start_t = time.time()
+                        next_disc_ep = int(disc_st["completed_episodes"]) + 1
+                        summary = actor_st["orchestrator"].run_episode(
+                            episode_idx=max(1, int(actor_st["completed_episodes"])),
+                            max_steps=max_steps,
+                            train_agent_every=train_every,
+                            disciple_orchestrator=disc_st["orchestrator"],
+                            disciple_episode_idx=next_disc_ep,
+                        )
+                        ep_dur = time.time() - ep_start_t
+                        disc_summary = summary.pop("disciple_summary", summary)
+                        disc_summary["partner_seed"] = actor_seed
+                        disc_summary["arena_phase"] = phase_idx
+                        disc_summary["arena_round"] = round_idx
+                        disc_st["completed_episodes"] = next_disc_ep
+                        _record_seed_episode_post(
+                            disc_st,
+                            summary=disc_summary,
+                            ep_duration=ep_dur,
+                            role_label=f"[DISC<-Actor {actor_seed}]",
+                            partner_seed=actor_seed,
+                            phase_idx=phase_idx,
+                            round_idx=round_idx,
+                        )
+
+    results: List[Dict[str, Any]] = []
+    peak_gpu_mem_mb = (
+        float(torch.cuda.max_memory_allocated() / (1024.0**2)) if use_cuda else 0.0
+    )
+    for seed in seeds:
+        st = seed_states[seed]
+        seed_ckpt_dir = st["seed_ckpt_dir"]
+        last_ep = int(st["completed_episodes"])
+        total_env_steps = int(st["total_env_steps"])
+        skipped = bool(st["is_resumed"] and int(st["start_ep"]) > episodes)
+        if seed_ckpt_dir is not None and not skipped:
+            final_bench = st["benchmark_evals"].get(last_ep)
+            final_comp = (
+                compute_composite_benchmark_score(final_bench)
+                if final_bench is not None
+                else None
+            )
+            final_ckpt = save_training_checkpoint(
+                path=seed_ckpt_dir / "final_model.pt",
+                seed=seed,
+                episode=last_ep,
+                total_env_steps=total_env_steps,
+                cfg=sys_cfg,
+                agent=st["agent"],
+                tweaker=st["tweaker"],
+                balancer=st["balancer"],
+                orchestrator=st["orchestrator"],
+                benchmark_metrics=final_bench,
+                composite_score=final_comp,
+            )
+            st["final_checkpoint_path"] = str(final_ckpt)
+            latest_ckpt = save_training_checkpoint(
+                path=seed_ckpt_dir / "latest_checkpoint.pt",
+                seed=seed,
+                episode=last_ep,
+                total_env_steps=total_env_steps,
+                cfg=sys_cfg,
+                agent=st["agent"],
+                tweaker=st["tweaker"],
+                balancer=st["balancer"],
+                orchestrator=st["orchestrator"],
+                benchmark_metrics=final_bench,
+                composite_score=final_comp,
+            )
+            if st["best_checkpoint_path"] is None:
+                best_ckpt = save_training_checkpoint(
+                    path=seed_ckpt_dir / "best_model.pt",
+                    seed=seed,
+                    episode=last_ep,
+                    total_env_steps=total_env_steps,
+                    cfg=sys_cfg,
+                    agent=st["agent"],
+                    tweaker=st["tweaker"],
+                    balancer=st["balancer"],
+                    orchestrator=st["orchestrator"],
+                    benchmark_metrics=final_bench,
+                    composite_score=final_comp,
+                )
+                st["best_checkpoint_path"] = str(best_ckpt)
+            meta = {
+                "seed": int(seed),
+                "completed_episodes": int(last_ep),
+                "target_episodes": int(episodes),
+                "remaining_episodes": max(0, int(episodes - last_ep)),
+                "total_env_steps": int(total_env_steps),
+                "is_resumed": bool(st["is_resumed"]),
+                "resume_count": int(st["resume_count"]),
+                "best_composite_score": (
+                    float(st["best_composite_score"])
+                    if float(st["best_composite_score"]) > float("-inf")
+                    else None
+                ),
+                "best_checkpoint_path": st["best_checkpoint_path"],
+                "latest_checkpoint_path": str(latest_ckpt),
+                "step_milestones_reached": sorted(list(st["step_milestones_reached"])),
+                "last_ema_win_rate": float(st["orchestrator"].win_evaluator.ema_win_rate),
+                "last_r_ref": float(st["orchestrator"].win_evaluator.r_ref),
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            save_progress_metadata(seed_ckpt_dir / "progress.json", meta)
+        elif seed_ckpt_dir is not None and (seed_ckpt_dir / "final_model.pt").exists():
+            st["final_checkpoint_path"] = str(seed_ckpt_dir / "final_model.pt")
+
+        st["env"].close()
+        total_wall_sec = max(1e-6, time.time() - float(st["start_time"]))
+        results.append(
+            {
+                "seed": seed,
+                "episodes": st["episode_logs"],
+                "benchmarks": st["benchmark_evals"],
+                "final_ema_win_rate": st["orchestrator"].win_evaluator.ema_win_rate,
+                "param_count": st["param_count"],
+                "peak_gpu_mem_mb": peak_gpu_mem_mb,
+                "total_env_steps": total_env_steps,
+                "total_wall_sec": 0.0 if skipped else total_wall_sec,
+                "sec_per_step": 0.0 if skipped else total_wall_sec / max(1, total_env_steps),
+                "pruned": False,
+                "mem_exceeded": False,
+                "best_composite_score": (
+                    float(st["best_composite_score"])
+                    if float(st["best_composite_score"]) > float("-inf")
+                    else None
+                ),
+                "best_checkpoint_path": st["best_checkpoint_path"],
+                "final_checkpoint_path": st["final_checkpoint_path"],
+                "periodic_checkpoint_paths": st["periodic_checkpoint_paths"],
+                "milestone_checkpoint_paths": st["milestone_checkpoint_paths"],
+                "completed_episodes": last_ep,
+                "target_episodes": episodes,
+                "is_resumed": bool(st["is_resumed"]),
+                "resume_count": int(st["resume_count"]),
+                "skipped": skipped,
+                "arena_mode": True,
+            }
+        )
+
+    return results
 
 
 def _parallel_seed_worker(kwargs: Dict[str, Any]) -> Dict[str, Any]:
@@ -724,6 +1599,13 @@ def _parallel_seed_worker(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         err_msg = f"\n[FATAL ERROR in Worker for Seed {seed}]: {exc}\n{tb}\n"
         sys.stderr.write(err_msg)
         sys.stderr.flush()
+        log_file = kwargs.get("log_file")
+        if log_file:
+            try:
+                with open(log_file, "a", encoding="utf-8") as f:
+                    f.write(err_msg)
+            except Exception:
+                pass
         raise
 
 
@@ -734,14 +1616,14 @@ def main(argv: List[str] | None = None) -> Dict[str, Any]:
     parser.add_argument(
         "--config",
         type=str,
-        default="config/dog_optimal_config.yaml",
+        default="config/default_config.yaml",
         help="Path to YAML configuration file.",
     )
     parser.add_argument(
         "--seeds",
         type=int,
         default=None,
-        help="Number of random seeds to run.",
+        help="Number of random seeds to run (defaults to config run.seeds or 3).",
     )
     parser.add_argument(
         "--episodes",
@@ -765,13 +1647,13 @@ def main(argv: List[str] | None = None) -> Dict[str, Any]:
         "--device",
         type=str,
         default=None,
-        help="Compute device (cpu or cuda).",
+        help="Compute device (cpu or cuda; defaults to config run.device).",
     )
     parser.add_argument(
         "--parallel-seeds",
         type=int,
         default=None,
-        help="Number of seeds to execute concurrently.",
+        help="Number of seeds to execute concurrently (defaults to config run.parallel_seeds).",
     )
     parser.add_argument(
         "--output-dir",
@@ -783,29 +1665,48 @@ def main(argv: List[str] | None = None) -> Dict[str, Any]:
         "--checkpoint-interval",
         type=int,
         default=None,
-        help="Episode interval for periodic checkpoints.",
+        help="Episode interval for periodic milestone checkpoints (defaults to config run.checkpoint_interval).",
     )
     parser.add_argument(
         "--no-save-checkpoints",
         action="store_true",
-        help="Disable saving PyTorch model checkpoints to disk.",
+        help="Disable saving PyTorch model checkpoints (.pt) to disk.",
     )
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="Resume training from latest checkpoint.",
+        help="Resume training from latest checkpoint in output-dir/checkpoints/seed_<seed>/.",
     )
     parser.add_argument(
         "--step-milestones",
         type=str,
         default="1000000,3000000,10000000",
-        help="Comma-separated cumulative step milestones.",
+        help="Comma-separated cumulative step milestones (e.g. '1000000,3000000,10000000').",
     )
     parser.add_argument(
         "--log-dir",
         type=str,
         default=None,
-        help="Directory to write per-seed log files.",
+        help="Directory to write per-seed log and progress files (defaults to output-dir/logs).",
+    )
+    parser.add_argument(
+        "--arena-mode",
+        dest="arena_mode",
+        action="store_true",
+        default=None,
+        help="Enable multi-seed Arena Mode co-training (active actors + 1-on-1 offline actor-critic disciples).",
+    )
+    parser.add_argument(
+        "--no-arena-mode",
+        dest="arena_mode",
+        action="store_false",
+        help="Disable multi-seed Arena Mode co-training.",
+    )
+    parser.add_argument(
+        "--arena-episodes-per-match",
+        type=int,
+        default=None,
+        help="Number of episodes per actor/disciple round pairing before rotating within the phase.",
     )
     args = parser.parse_args(argv)
 
@@ -816,19 +1717,52 @@ def main(argv: List[str] | None = None) -> Dict[str, Any]:
             la_mcts=replace(cfg.la_mcts, n_sim=args.n_sim, n_sim_eval=args.n_sim),
         )
 
-    num_seeds = args.seeds if args.seeds is not None else (cfg.run.seeds if cfg.run.seeds > 0 else 3)
+    num_seeds = (
+        args.seeds
+        if args.seeds is not None
+        else (cfg.run.seeds if cfg.run.seeds > 0 else 3)
+    )
     seed_offset = cfg.run.seed_offset if cfg.run.seed_offset > 0 else 42
-    num_episodes = args.episodes if args.episodes is not None else (cfg.run.episodes if cfg.run.episodes > 0 else cfg.brl.total_episodes)
-    max_steps = args.max_steps if args.max_steps is not None else (cfg.run.max_steps if cfg.run.max_steps > 0 else cfg.dog_morph.max_episode_steps)
+    num_episodes = (
+        args.episodes
+        if args.episodes is not None
+        else (
+            cfg.run.episodes
+            if cfg.run.episodes > 0
+            else cfg.brl.total_episodes
+        )
+    )
+    max_steps = (
+        args.max_steps
+        if args.max_steps is not None
+        else (
+            cfg.run.max_steps
+            if cfg.run.max_steps > 0
+            else cfg.dog_morph.max_episode_steps
+        )
+    )
     device = args.device if args.device is not None else (cfg.run.device or "cpu")
     if device.startswith("cuda") and not torch.cuda.is_available():
         device = "cpu"
-    parallel_seeds = args.parallel_seeds if args.parallel_seeds is not None else max(1, int(cfg.run.parallel_seeds))
-    eval_interval = cfg.run.eval_interval if cfg.run.eval_interval > 0 and args.episodes is None else max(1, min(10, num_episodes))
-    checkpoint_interval = args.checkpoint_interval if args.checkpoint_interval is not None else int(cfg.run.checkpoint_interval)
-
+    parallel_seeds = (
+        args.parallel_seeds
+        if args.parallel_seeds is not None
+        else max(1, int(cfg.run.parallel_seeds))
+    )
+    eval_interval = (
+        cfg.run.eval_interval
+        if cfg.run.eval_interval > 0 and args.episodes is None
+        else max(1, min(10, num_episodes))
+    )
+    checkpoint_interval = (
+        args.checkpoint_interval
+        if args.checkpoint_interval is not None
+        else int(cfg.run.checkpoint_interval)
+    )
     out_dir = Path(args.output_dir)
-    ckpt_root_dir: Optional[Path] = None if args.no_save_checkpoints else (out_dir / "checkpoints")
+    ckpt_root_dir: Optional[Path] = (
+        None if args.no_save_checkpoints else (out_dir / "checkpoints")
+    )
     log_dir = Path(args.log_dir) if args.log_dir is not None else (out_dir / "logs")
     log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -843,65 +1777,202 @@ def main(argv: List[str] | None = None) -> Dict[str, Any]:
                     pass
     step_milestones.sort()
 
+    arena_mode = (
+        bool(args.arena_mode)
+        if args.arena_mode is not None
+        else bool(getattr(cfg.run, "arena_mode", True))
+    )
+    arena_episodes_per_match = (
+        max(1, int(args.arena_episodes_per_match))
+        if args.arena_episodes_per_match is not None
+        else max(1, int(getattr(cfg.run, "arena_episodes_per_match", 1)))
+    )
+
+    global_start_time = time.time()
     print("=" * 80)
     print("  QUADRUPED DOG (Unitree Go1) BRL + LA-MCTS Training Pipeline")
     print(f"  Config        : {args.config}")
     print(f"  Device        : {device}")
     print(f"  Seeds         : {num_seeds} ({seed_offset} .. {seed_offset + num_seeds - 1}) [parallel={parallel_seeds}]")
+    print(
+        f"  Arena Mode    : {'Enabled' if (arena_mode and num_seeds >= 2) else 'Disabled'}"
+        + (f" ({arena_episodes_per_match} ep/round pairing)" if (arena_mode and num_seeds >= 2) else "")
+    )
     print(f"  Episodes/Seed : {num_episodes}")
     print(f"  Max Steps/Ep  : {max_steps}")
     print(f"  MCTS Sims/Step: {cfg.la_mcts.n_sim}")
     print(f"  Eval Interval : Every {eval_interval} episodes")
     print(f"  Resume Mode   : {'Enabled (--resume)' if args.resume else 'Disabled (Fresh Run)'}")
+    if step_milestones:
+        ms_str = ", ".join(f"{m:,}" for m in step_milestones)
+        print(f"  Step Milestones: {ms_str}")
+    if ckpt_root_dir is not None:
+        ckpt_int_str = (
+            f"Every {checkpoint_interval} episodes + Latest + Best + Final"
+            if checkpoint_interval > 0
+            else "Latest + Best + Final per seed"
+        )
+        print(f"  Checkpoints   : {ckpt_root_dir} ({ckpt_int_str})")
+    else:
+        print("  Checkpoints   : Disabled (--no-save-checkpoints)")
     print(f"  Output Dir    : {args.output_dir}")
     print(f"  Logs Dir      : {log_dir}")
     print("=" * 80, flush=True)
 
-    seed_list = [seed_offset + i for i in range(num_seeds)]
-    tasks = []
-    for idx, s in enumerate(seed_list):
-        tasks.append({
-            "seed": s,
-            "cfg": cfg,
-            "episodes": num_episodes,
-            "max_steps": max_steps,
-            "eval_interval": eval_interval,
-            "device": device,
-            "seed_idx": idx,
-            "total_seeds": num_seeds,
-            "verbose": True,
-            "checkpoint_dir": ckpt_root_dir,
-            "checkpoint_interval": checkpoint_interval,
-            "resume": args.resume,
-            "step_milestones": step_milestones,
-            "log_file": log_dir / f"seed_{s}.log",
-            "progress_jsonl_file": log_dir / f"progress_seed_{s}.jsonl",
-            "parallel_mode": parallel_seeds > 1,
-        })
-
-    all_results: List[Dict[str, Any]] = []
-    if parallel_seeds > 1 and len(tasks) > 1:
-        with ProcessPoolExecutor(max_workers=parallel_seeds) as executor:
-            future_to_seed = {executor.submit(_parallel_seed_worker, t): t["seed"] for t in tasks}
-            for fut in as_completed(future_to_seed):
-                sd = future_to_seed[fut]
-                try:
-                    res = fut.result()
-                    all_results.append(res)
-                except Exception as exc:
-                    print(f"Seed {sd} failed with exception: {exc}")
+    all_seed_results: List[Dict[str, Any]] = []
+    if arena_mode and num_seeds >= 2:
+        seed_list = [seed_offset + s_idx for s_idx in range(num_seeds)]
+        all_seed_results = run_arena_training(
+            seeds=seed_list,
+            cfg=cfg,
+            episodes=num_episodes,
+            max_steps=max_steps,
+            eval_interval=eval_interval,
+            device=device,
+            verbose=True,
+            checkpoint_dir=ckpt_root_dir,
+            checkpoint_interval=checkpoint_interval,
+            resume=args.resume,
+            step_milestones=step_milestones,
+            log_dir=log_dir,
+            arena_episodes_per_match=arena_episodes_per_match,
+        )
+    elif parallel_seeds <= 1 or num_seeds <= 1:
+        for s_idx in range(num_seeds):
+            seed_val = seed_offset + s_idx
+            res = run_single_seed(
+                seed=seed_val,
+                cfg=cfg,
+                episodes=num_episodes,
+                max_steps=max_steps,
+                eval_interval=eval_interval,
+                device=device,
+                seed_idx=s_idx,
+                total_seeds=num_seeds,
+                verbose=True,
+                parallel_mode=False,
+                checkpoint_dir=ckpt_root_dir,
+                checkpoint_interval=checkpoint_interval,
+                resume=args.resume,
+                step_milestones=step_milestones,
+                log_file=str(log_dir / f"seed_{seed_val}.log"),
+                progress_jsonl_file=str(log_dir / f"seed_{seed_val}_progress.jsonl"),
+            )
+            all_seed_results.append(res)
     else:
-        for t in tasks:
-            res = run_single_seed(**t)
-            all_results.append(res)
+        worker_jobs = [
+            {
+                "seed": seed_offset + s_idx,
+                "cfg": cfg,
+                "episodes": num_episodes,
+                "max_steps": max_steps,
+                "eval_interval": eval_interval,
+                "device": device,
+                "seed_idx": s_idx,
+                "total_seeds": num_seeds,
+                "verbose": True,
+                "parallel_mode": True,
+                "checkpoint_dir": ckpt_root_dir,
+                "checkpoint_interval": checkpoint_interval,
+                "resume": args.resume,
+                "step_milestones": step_milestones,
+                "log_file": str(log_dir / f"seed_{seed_offset + s_idx}.log"),
+                "progress_jsonl_file": str(log_dir / f"seed_{seed_offset + s_idx}_progress.jsonl"),
+            }
+            for s_idx in range(num_seeds)
+        ]
+        results_by_idx: Dict[int, Dict[str, Any]] = {}
+        with ProcessPoolExecutor(max_workers=min(parallel_seeds, num_seeds)) as pool:
+            fut_to_idx = {
+                pool.submit(_parallel_seed_worker, job): job["seed_idx"]
+                for job in worker_jobs
+            }
+            for fut in as_completed(fut_to_idx):
+                idx = fut_to_idx[fut]
+                results_by_idx[idx] = fut.result()
+        all_seed_results = [results_by_idx[i] for i in range(num_seeds)]
 
-    summary_file = out_dir / "dog_training_summary.json"
-    summary_file.parent.mkdir(parents=True, exist_ok=True)
-    with summary_file.open("w", encoding="utf-8") as f:
-        json.dump({"seeds": [r["seed"] for r in all_results], "results": all_results}, f, indent=2)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"\n[DONE] Quadruped Dog training complete! Results saved to {summary_file}")
-    return {"all_results": all_results}
+    best_overall_ckpt_path: Optional[str] = None
+    final_overall_ckpt_path: Optional[str] = None
+    if ckpt_root_dir is not None and all_seed_results:
+        scored_seeds = [
+            r
+            for r in all_seed_results
+            if r.get("best_checkpoint_path") is not None
+        ]
+        if scored_seeds:
+            best_seed_res = max(
+                scored_seeds,
+                key=lambda r: (
+                    float(r["best_composite_score"])
+                    if r.get("best_composite_score") is not None
+                    else float("-inf")
+                ),
+            )
+            src_best = Path(str(best_seed_res["best_checkpoint_path"]))
+            if src_best.exists():
+                dst_best = out_dir / "best_overall_model.pt"
+                shutil.copy2(src_best, dst_best)
+                best_overall_ckpt_path = str(dst_best)
+
+            src_final = (
+                Path(str(best_seed_res["final_checkpoint_path"]))
+                if best_seed_res.get("final_checkpoint_path")
+                else None
+            )
+            if src_final is not None and src_final.exists():
+                dst_final = out_dir / "final_model.pt"
+                shutil.copy2(src_final, dst_final)
+                final_overall_ckpt_path = str(dst_final)
+
+    summary_path = out_dir / "benchmark_summary.json"
+    with summary_path.open("w", encoding="utf-8") as f:
+        json.dump(all_seed_results, f, indent=2)
+
+    status_path = out_dir / "training_status.json"
+    status_summary = {
+        "num_seeds": num_seeds,
+        "target_episodes_per_seed": num_episodes,
+        "total_env_steps": sum(int(r.get("total_env_steps", 0)) for r in all_seed_results),
+        "seeds": {
+            int(r["seed"]): {
+                "completed_episodes": int(r.get("completed_episodes", len(r.get("episodes", [])))),
+                "total_env_steps": int(r.get("total_env_steps", 0)),
+                "best_composite_score": r.get("best_composite_score"),
+                "final_ema_win_rate": r.get("final_ema_win_rate"),
+                "is_resumed": r.get("is_resumed", False),
+                "resume_count": r.get("resume_count", 0),
+            }
+            for r in all_seed_results
+        },
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    with status_path.open("w", encoding="utf-8") as sf:
+        json.dump(status_summary, sf, indent=2)
+
+    total_time_str = format_time_duration(time.time() - global_start_time)
+    print("=" * 80)
+    print(f"  All {num_seeds} Quadruped Dog seeds completed in {total_time_str}!")
+    print(f"  Summary saved to     : {summary_path}")
+    print(f"  Status saved to      : {status_path}")
+    if best_overall_ckpt_path is not None:
+        print(f"  Best Overall Model   : {best_overall_ckpt_path}")
+    if final_overall_ckpt_path is not None:
+        print(f"  Final Overall Model  : {final_overall_ckpt_path}")
+    if ckpt_root_dir is not None:
+        print(f"  Per-Seed Checkpoints : {ckpt_root_dir}/seed_<N>/{{latest_checkpoint.pt, best_model.pt, final_model.pt}}")
+    print(f"  Per-Seed Logs        : {log_dir}/seed_<N>.log")
+    print("=" * 80, flush=True)
+
+    return {
+        "seeds": all_seed_results,
+        "summary_path": str(summary_path),
+        "status_path": str(status_path),
+        "best_overall_checkpoint_path": best_overall_ckpt_path,
+        "final_overall_checkpoint_path": final_overall_ckpt_path,
+    }
 
 
 if __name__ == "__main__":
