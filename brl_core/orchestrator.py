@@ -48,14 +48,24 @@ class BRLTrainingOrchestrator:
         self.episode_history: List[Dict[str, Any]] = []
         self._warmup_returns: List[float] = []
         self._warmup_survival_steps: List[int] = []
+        self._warmup_velocities: List[float] = []
         self._warmup_calibrated: bool = False
+
+    def get_warmup_rolling_velocity(self) -> float:
+        """Returns the rolling mean effective forward velocity (m/s) over the warmup window."""
+        if not self._warmup_velocities:
+            return 0.0
+        vel_window = max(1, int(getattr(self.cfg.brl, "warmup_vel_window", 20)))
+        return float(np.mean(self._warmup_velocities[-vel_window:]))
 
     def _is_in_warmup(self, episode_idx: int, step_limit: int) -> bool:
         """Returns True while BRL warmup is active.
 
         Warmup only ends when BOTH:
         1) The configured warmup_episodes (e.g. 80 or 150) have been completed (episode_idx > warmup_episodes), AND
-        2) The running 20-episode survival mean has hit step_limit (1000 steps in full episodes),
+        2) When warmup_target_velocity > 0, the rolling warmup_vel_window-episode mean effective forward velocity
+           reaches warmup_target_velocity (e.g. 2.5 m/s); otherwise (<= 0), the running 20-episode survival mean
+           hits step_limit,
         whichever comes latest. Once warmup ends and calibrates, it remains ended.
         """
         if self._warmup_calibrated:
@@ -63,6 +73,13 @@ class BRLTrainingOrchestrator:
         warmup_eps = int(self.cfg.brl.warmup_episodes)
         if episode_idx <= warmup_eps:
             return True
+        target_vel = float(getattr(self.cfg.brl, "warmup_target_velocity", 0.0))
+        vel_window = max(1, int(getattr(self.cfg.brl, "warmup_vel_window", 20)))
+        if target_vel > 0.0:
+            if len(self._warmup_velocities) < vel_window:
+                return True
+            recent_mean_vel = float(np.mean(self._warmup_velocities[-vel_window:]))
+            return recent_mean_vel < target_vel
         req_window = min(20, max(1, warmup_eps))
         if len(self._warmup_survival_steps) < req_window:
             return True
@@ -298,12 +315,19 @@ class BRLTrainingOrchestrator:
                 terminated_unhealthy=unhealthy_term,
             )
         if is_warmup:
+            step_frac = min(1.0, float(steps) / float(max(1, step_limit)))
+            eff_warmup_vel = float(x_vel) * step_frac
+            vel_window = max(1, int(getattr(self.cfg.brl, "warmup_vel_window", 20)))
+            hist_cap = max(20, vel_window)
             self._warmup_returns.append(float(ep_return))
-            if len(self._warmup_returns) > 20:
-                self._warmup_returns = self._warmup_returns[-20:]
+            if len(self._warmup_returns) > hist_cap:
+                self._warmup_returns = self._warmup_returns[-hist_cap:]
             self._warmup_survival_steps.append(int(steps))
-            if len(self._warmup_survival_steps) > 20:
-                self._warmup_survival_steps = self._warmup_survival_steps[-20:]
+            if len(self._warmup_survival_steps) > hist_cap:
+                self._warmup_survival_steps = self._warmup_survival_steps[-hist_cap:]
+            self._warmup_velocities.append(eff_warmup_vel)
+            if len(self._warmup_velocities) > hist_cap:
+                self._warmup_velocities = self._warmup_velocities[-hist_cap:]
         win_ind, dom_score, ema_win = self.win_evaluator.evaluate_episode(
             episode_return=ep_return,
             terminated_unhealthy=unhealthy_term,
@@ -391,6 +415,8 @@ class BRLTrainingOrchestrator:
             "target_vel": float(getattr(self.env, "target_vel", brl_info.get("target_vel", 0.0))),
             "current_vel": float(getattr(self.env, "current_vel", brl_info.get("current_vel", 0.0))),
             "reward_blend_alpha": float(brl_info.get("reward_blend_alpha", 0.0)),
+            "is_warmup": bool(is_warmup),
+            "warmup_rolling_vel": self.get_warmup_rolling_velocity(),
             "win_indicator": win_ind,
             "dominance_score": dom_score,
             "ema_win_rate": ema_win,
@@ -490,6 +516,8 @@ class BRLTrainingOrchestrator:
                     getattr(disciple_orchestrator.env, "current_vel", brl_info.get("current_vel", 0.0))
                 ),
                 "reward_blend_alpha": float(brl_info.get("reward_blend_alpha", 0.0)),
+                "is_warmup": bool(d_is_warmup),
+                "warmup_rolling_vel": disciple_orchestrator.get_warmup_rolling_velocity(),
                 "win_indicator": d_win_ind,
                 "dominance_score": d_dom_score,
                 "ema_win_rate": d_ema_win,

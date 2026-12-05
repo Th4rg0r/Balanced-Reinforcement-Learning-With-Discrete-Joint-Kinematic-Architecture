@@ -140,6 +140,12 @@ def save_training_checkpoint(
             "r_ref": float(orchestrator.win_evaluator.r_ref),
             "episodes_evaluated": int(orchestrator.win_evaluator.episodes_evaluated),
         },
+        "warmup_state": {
+            "warmup_calibrated": bool(orchestrator._warmup_calibrated),
+            "warmup_returns": [float(x) for x in orchestrator._warmup_returns],
+            "warmup_survival_steps": [int(x) for x in orchestrator._warmup_survival_steps],
+            "warmup_velocities": [float(x) for x in orchestrator._warmup_velocities],
+        },
         "benchmark_metrics": benchmark_metrics or {},
         "composite_score": float(composite_score) if composite_score is not None else None,
     }
@@ -267,6 +273,18 @@ def _restore_seed_state_from_payload(
         orchestrator.win_evaluator.episodes_evaluated = int(
             we_d.get("episodes_evaluated", orchestrator.win_evaluator.episodes_evaluated)
         )
+
+    if "warmup_state" in payload:
+        ws_d = payload["warmup_state"]
+        orchestrator._warmup_calibrated = bool(
+            ws_d.get("warmup_calibrated", orchestrator._warmup_calibrated)
+        )
+        if "warmup_returns" in ws_d:
+            orchestrator._warmup_returns = [float(x) for x in ws_d["warmup_returns"]]
+        if "warmup_survival_steps" in ws_d:
+            orchestrator._warmup_survival_steps = [int(x) for x in ws_d["warmup_survival_steps"]]
+        if "warmup_velocities" in ws_d:
+            orchestrator._warmup_velocities = [float(x) for x in ws_d["warmup_velocities"]]
 
     if "balancer_meta" in payload:
         bm = payload["balancer_meta"]

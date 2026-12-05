@@ -490,6 +490,7 @@ def test_orchestrator_post_warmup_calibration() -> None:
     cfg.brl.warmup_episodes = 25
     cfg.brl.brl_episodes = 100
     cfg.brl.min_win_velocity = 0.0
+    cfg.brl.warmup_target_velocity = 0.0
     cfg.ant_morph.max_episode_steps = 1
 
     # 25 warmup episodes + 1 post-warmup episode (return=-190 -> should win vs median(-210) if moving, or test r_ref & ema)
@@ -566,6 +567,7 @@ def test_orchestrator_dual_condition_warmup_whichever_comes_latest() -> None:
     cfg.brl.warmup_episodes = 25
     cfg.brl.brl_episodes = 100
     cfg.brl.min_win_velocity = 0.0
+    cfg.brl.warmup_target_velocity = 0.0
     cfg.ant_morph.max_episode_steps = 10
 
     # Episodes 1..30 survive only 5 steps (< 10 step_limit), then episodes 31..50 survive full 10 steps.
@@ -589,4 +591,104 @@ def test_orchestrator_dual_condition_warmup_whichever_comes_latest() -> None:
     # Episode 51: episode_idx (51) > warmup_episodes (25) AND last 20 episodes (31..50) all survived 10 steps!
     orch.run_episode(episode_idx=51, max_steps=10, train_agent_every=20)
     assert orch._warmup_calibrated is True
+
+
+def test_orchestrator_warmup_velocity_rolling_window_gate() -> None:
+    """Verifies BRL warmup only ends when episode_idx > warmup_episodes AND 20-ep rolling velocity >= 2.5 m/s."""
+    from brl_core.orchestrator import BRLTrainingOrchestrator
+    from brl_core.tweaker import StochasticTweakerActorCritic
+    from config import SystemConfig, load_config
+
+    default_cfg = SystemConfig()
+    yaml_cfg = load_config("config/default_config.yaml")
+    assert abs(default_cfg.brl.warmup_target_velocity - 2.5) < 1e-9
+    assert default_cfg.brl.warmup_vel_window == 20
+    assert abs(yaml_cfg.brl.warmup_target_velocity - 2.5) < 1e-9
+    assert yaml_cfg.brl.warmup_vel_window == 20
+
+    class _VelSeqEnv:
+        def __init__(self, ep_specs: list[tuple[int, float, float]]) -> None:
+            # Each entry: (steps, x_velocity, per_step_return)
+            self._specs = ep_specs
+            self._ep_idx = -1
+            self._step_in_ep = 0
+
+        def reset(self, options=None):
+            self._ep_idx += 1
+            self._step_in_ep = 0
+            return np.zeros(27, dtype=np.float32), {
+                "morphology_mask": np.ones(8, dtype=np.float32),
+                "perceived_tweak_vector": np.zeros(18, dtype=np.float32),
+            }
+
+        def step(self, action):
+            self._step_in_ep += 1
+            target_s, x_vel, step_ret = self._specs[min(self._ep_idx, len(self._specs) - 1)]
+            done = self._step_in_ep >= target_s
+            return (
+                np.zeros(27, dtype=np.float32),
+                step_ret,
+                done and target_s < 10,
+                done and target_s >= 10,
+                {"brl_metrics": {"x_velocity": x_vel, "total_distance": x_vel * target_s * 0.05}},
+            )
+
+    class _DummyAgent:
+        def select_action(self, obs, deterministic=False, limb_kinematics=None):
+            return np.zeros(8, dtype=np.float32)
+
+        def observe_transition(self, *args, **kwargs):
+            pass
+
+        def train_step(self):
+            return {}
+
+    cfg = SystemConfig()
+    cfg.brl.warmup_episodes = 10
+    cfg.brl.brl_episodes = 200
+    cfg.brl.warmup_target_velocity = 2.5
+    cfg.brl.warmup_vel_window = 20
+    cfg.ant_morph.max_episode_steps = 10
+
+    # Ep 1..15: full 10 steps at 1.5 m/s -> > warmup_episodes=10, but rolling vel < 2.5 (still warmup)
+    # Ep 16..30: 15 episodes of early-falling lunges (2/10 steps at 3.0 m/s -> effective 0.6 m/s) -> still warmup!
+    # Ep 31..35: 5 full episodes at 2.55 m/s (rolling 20 has 15*0.6 + 5*2.55 = 1.0875 m/s < 2.5) -> still warmup!
+    # Ep 36..50: 15 more full episodes at 2.55 m/s -> before ep 50, rolling 20 is (0.6 + 19*2.55)/20 = 2.4525 < 2.5;
+    #            after ep 50, last 20 are all 2.55 m/s >= 2.5!
+    # Ep 51: exits warmup & calibrates!
+    # Ep 52: even with slow harsh episode (0.5 m/s), stays out of warmup (_warmup_calibrated=True).
+    specs = (
+        [(10, 1.5, 10.0)] * 15
+        + [(2, 3.0, 5.0)] * 15
+        + [(10, 2.55, 20.0)] * 20
+        + [(10, 2.55, 25.0)]
+        + [(10, 0.5, 5.0)]
+    )
+    env = _VelSeqEnv(specs)
+    orch = BRLTrainingOrchestrator(
+        env=env,
+        agent=_DummyAgent(),
+        tweaker=StochasticTweakerActorCritic(config=cfg.brl, device="cpu"),
+        balancer=DDPGBalancer(config=cfg.brl, device="cpu"),
+        config=cfg,
+    )
+
+    for ep in range(1, 51):
+        s = orch.run_episode(episode_idx=ep, max_steps=10, train_agent_every=20)
+        assert orch._warmup_calibrated is False
+        assert s["is_warmup"] is True
+        assert abs(s["budget"] - cfg.brl.warmup_budget) < 1e-5
+
+    # Episode 51 exits warmup, resets ema_win_rate to 0.50 prior to evaluation, and calibrates r_ref to 200.0
+    s51 = orch.run_episode(episode_idx=51, max_steps=10, train_agent_every=20)
+    assert orch._warmup_calibrated is True
+    assert s51["is_warmup"] is False
+    assert s51["win_indicator"] == 1
+    assert abs(s51["ema_win_rate"] - 0.525) < 1e-6
+
+    # Episode 52 remains out of warmup despite harsh-condition velocity < 2.5
+    s52 = orch.run_episode(episode_idx=52, max_steps=10, train_agent_every=20)
+    assert orch._warmup_calibrated is True
+    assert s52["is_warmup"] is False
+
 

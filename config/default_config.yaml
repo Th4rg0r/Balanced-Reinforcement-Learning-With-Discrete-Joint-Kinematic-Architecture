@@ -33,33 +33,33 @@ la_mcts:
   lambda_v: 0.5
   lambda_r: 1.0
   lambda_p: 1.0
-  lambda_ent: 0.01
+  lambda_ent: 0.015
   c_reg: 0.0001
   n_sim: 32
   n_sim_eval: 64
   k_act: 16
-  c_1: 1.25
+  c_1: 1.35
   c_2: 19652.0
-  root_tau_beta: 0.85
-  inner_tau_beta: 0.70
+  root_tau_beta: 0.95
+  inner_tau_beta: 0.75
   root_dirichlet_alpha: 0.30
-  root_exploration_fraction: 0.0
-  root_exploration_fraction_end: 0.0
-  tau_act_train: 0.25
-  tau_act_train_end: 0.10
+  root_exploration_fraction: 0.08
+  root_exploration_fraction_end: 0.02
+  tau_act_train: 0.32
+  tau_act_train_end: 0.12
   tau_act_eval: 0.05
   adaptive_exploration: true
-  min_policy_std_target: 0.14
-  min_policy_std_target_end: 0.08
-  exploration_boost_max: 1.15
-  latent_noise_std: 0.01
+  min_policy_std_target: 0.17
+  min_policy_std_target_end: 0.09
+  exploration_boost_max: 1.25
+  latent_noise_std: 0.02
   latent_noise_std_end: 0.0
   mode_hold_steps: 4
   mode_commitment_prob: 0.20
-  lambda_peak_ent: 0.06
+  lambda_peak_ent: 0.08
   lambda_peak_ent_end: 0.01
-  peak_entropy_floor_ratio: 0.45
-  lambda_peak_sep: 0.12
+  peak_entropy_floor_ratio: 0.55
+  lambda_peak_sep: 0.15
   lambda_peak_sep_end: 0.03
   min_peak_separation: 0.35
   critic_warmup_steps: 5000
@@ -103,6 +103,8 @@ brl:
   beta_ent: 0.01
   beta_ent_end: 0.002
   warmup_episodes: 150
+  warmup_target_velocity: 2.5   # 20-episode rolling mean x_velocity (m/s) required to exit warmup (0.0 disables)
+  warmup_vel_window: 20         # rolling episode window size for warmup velocity gate
   brl_episodes: 10000
   total_episodes: 10000
   warmup_limit: 30.0
@@ -123,7 +125,7 @@ ant_morph:
   ctrl_cost_weight:  0.5 # 0.30     # training-only agent_reward torque cost weight (blends to standard Ant-v5 0.5)
   benchmark_vel_ref: 0.20
   torque_return_ref: 1000.0
-  exploration_return_ref: 2000.0
+  exploration_return_ref: 2500.0
   forward_return_ref: 5000.0 # rolling-20 raw return at which forward_reward_weight -> 1.0 and ctrl_cost_weight -> 0.5
   vel_std_threshold: 0.0 # 0.20
   vel_shift_factor: 3000.0

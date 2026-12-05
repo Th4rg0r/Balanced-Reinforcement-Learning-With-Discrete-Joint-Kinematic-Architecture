@@ -123,6 +123,8 @@ class BRLConfig:
     beta_ent: float = 0.01
     beta_ent_end: float = 0.002
     warmup_episodes: int = 150
+    warmup_target_velocity: float = 2.5
+    warmup_vel_window: int = 20
     brl_episodes: int = 10000
     total_episodes: int = 10000
     warmup_limit: float = 50.0

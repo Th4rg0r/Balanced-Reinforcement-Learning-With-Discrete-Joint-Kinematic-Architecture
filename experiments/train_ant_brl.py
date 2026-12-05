@@ -265,6 +265,12 @@ def save_training_checkpoint(
             "r_ref": float(orchestrator.win_evaluator.r_ref),
             "episodes_evaluated": int(orchestrator.win_evaluator.episodes_evaluated),
         },
+        "warmup_state": {
+            "warmup_calibrated": bool(orchestrator._warmup_calibrated),
+            "warmup_returns": [float(x) for x in orchestrator._warmup_returns],
+            "warmup_survival_steps": [int(x) for x in orchestrator._warmup_survival_steps],
+            "warmup_velocities": [float(x) for x in orchestrator._warmup_velocities],
+        },
         "vel_curriculum": {
             "mode": "return",
             "target_return": float(getattr(orchestrator.env, "target_return", 0.0)),
@@ -597,6 +603,18 @@ def run_single_seed(
                 orchestrator.win_evaluator.ema_win_rate = float(we_d.get("ema_win_rate", orchestrator.win_evaluator.ema_win_rate))
                 orchestrator.win_evaluator.r_ref = float(we_d.get("r_ref", orchestrator.win_evaluator.r_ref))
                 orchestrator.win_evaluator.episodes_evaluated = int(we_d.get("episodes_evaluated", orchestrator.win_evaluator.episodes_evaluated))
+
+            if "warmup_state" in payload:
+                ws_d = payload["warmup_state"]
+                orchestrator._warmup_calibrated = bool(
+                    ws_d.get("warmup_calibrated", orchestrator._warmup_calibrated)
+                )
+                if "warmup_returns" in ws_d:
+                    orchestrator._warmup_returns = [float(x) for x in ws_d["warmup_returns"]]
+                if "warmup_survival_steps" in ws_d:
+                    orchestrator._warmup_survival_steps = [int(x) for x in ws_d["warmup_survival_steps"]]
+                if "warmup_velocities" in ws_d:
+                    orchestrator._warmup_velocities = [float(x) for x in ws_d["warmup_velocities"]]
 
             if "vel_curriculum" in payload:
                 vc_d = payload["vel_curriculum"]
@@ -973,6 +991,8 @@ def run_single_seed(
                     "x_velocity": float(summary.get("x_velocity", 0.0)),
                     "ema_win_rate": float(summary.get("ema_win_rate", 0.0)),
                     "win": bool(summary.get("win_indicator", False)),
+                    "is_warmup": bool(summary.get("is_warmup", False)),
+                    "warmup_rolling_vel": float(summary.get("warmup_rolling_vel", 0.0)),
                     "r_ref": float(summary.get("r_ref", 0.0)),
                     "budget": float(summary.get("budget", 0.0)),
                     "loss_total": float(summary.get("loss_total", 0.0)),
@@ -1353,6 +1373,17 @@ def run_arena_training(
                     orchestrator.win_evaluator.episodes_evaluated = int(
                         we_d.get("episodes_evaluated", orchestrator.win_evaluator.episodes_evaluated)
                     )
+                if "warmup_state" in payload:
+                    ws_d = payload["warmup_state"]
+                    orchestrator._warmup_calibrated = bool(
+                        ws_d.get("warmup_calibrated", orchestrator._warmup_calibrated)
+                    )
+                    if "warmup_returns" in ws_d:
+                        orchestrator._warmup_returns = [float(x) for x in ws_d["warmup_returns"]]
+                    if "warmup_survival_steps" in ws_d:
+                        orchestrator._warmup_survival_steps = [int(x) for x in ws_d["warmup_survival_steps"]]
+                    if "warmup_velocities" in ws_d:
+                        orchestrator._warmup_velocities = [float(x) for x in ws_d["warmup_velocities"]]
                 if "vel_curriculum" in payload:
                     vc_d = payload["vel_curriculum"]
                     if vc_d.get("mode") == "return" or "recent_ep_returns" in vc_d:
@@ -1613,6 +1644,8 @@ def run_arena_training(
                     "x_velocity": vel_val,
                     "ema_win_rate": float(summary.get("ema_win_rate", 0.0)),
                     "win": bool(summary.get("win_indicator", False)),
+                    "is_warmup": bool(summary.get("is_warmup", False)),
+                    "warmup_rolling_vel": float(summary.get("warmup_rolling_vel", 0.0)),
                     "r_ref": float(summary.get("r_ref", 0.0)),
                     "budget": float(summary.get("budget", 0.0)),
                     "loss_total": float(summary.get("loss_total", 0.0)),
