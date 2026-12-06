@@ -3,11 +3,11 @@
 **Architectural Ideas for Self-Regulated Adversarial Training and Zero-Shot Multi-Leg Locomotion**
 
 **Author & Principal Architect:** **Peter Szakony** — **Resilient Coder PS e.U.** (Austria)  
-**Contact:** `peter.szakony@hotmail.com` | **License:** Apache 2.0 | **Detailed Literature & Diagnostic Audit:** [`evaluation.md`](evaluation.md) | **Draft Paper:** [`paper/main.tex`](paper/main.tex)
+**Contact:** `peter.szakony@hotmail.com` | **License:** Apache 2.0
 
 > [!NOTE]
 > **Project Scope & Status:**  
-> This README gives an accessible overview of the **architectural ideas and design decisions** introduced in this project—*what* was built, *why* each decision was made, and *why* the combination is promising. Active multi-seed training and ablation runs are ongoing. For an in-depth academic comparison and control-loop audit, see [`evaluation.md`](evaluation.md).
+> This README gives an accessible overview of the **architectural ideas and design decisions** introduced in this project—*what* was built, *why* each decision was made, and *why* the combination is promising. Active multi-seed training and ablation runs are ongoing.
 
 ---
 
@@ -93,12 +93,12 @@ flowchart LR
 ### 6. Progressive Velocity-to-Benchmark Reward Shaping
 
 * **The Decision:** Train initially on clean signed forward velocity, then smoothly blend into the full standard `Ant-v5` benchmark reward (which includes quadratic torque penalties and survival bonuses) as episode returns climb, while keeping evaluation 100% unmodified `Ant-v5`.
-* **Why It Was Made:** As diagnosed in [`evaluation.md`](evaluation.md), heavy early torque penalties combined with per-step survival bonuses create a *"survival paradox"*: standing still or falling early can score higher than energetic early walking attempts, stalling both the policy and the Win/Loss curriculum judge.
+* **Why It Was Made:** Heavy early torque penalties combined with per-step survival bonuses create a *"survival paradox"*: standing still or falling early can score higher than energetic early walking attempts, stalling both the policy and the Win/Loss curriculum judge.
 * **Why It Is Promising:** Gives the spider an unmistakable reason to move forward from the very first episode, then naturally tightens energy efficiency once forward locomotion is established.
 
 ---
 
-## Comparison with Related Approaches (Summary from [`evaluation.md`](evaluation.md))
+## Comparison with Related Approaches
 
 | Challenge | Conventional / Prior Approach | Bottleneck in Practice | Idea Used in This Project |
 | :--- | :--- | :--- | :--- |
@@ -118,9 +118,7 @@ flowchart LR
 ├── brl_core/             # Balanced RL: Balancer ("Judge"), Tweaker ("Opponent"), Knapsack layer, Perception filter, Arena orchestrator
 ├── la_mcts/              # Limb-aware Backbone (Network 1), MorphologicalLimbHead (Network 2), FiLM Dynamics & Sampled MCTS
 ├── config/               # Dataclass defaults and config/default_config.yaml
-├── experiments/          # Multi-seed Arena training, benchmark suite, progress plots & video/live viewer tools
-├── evaluation.md         # Literature comparison and forensic control-loop audit
-└── paper/                # Working preprint manuscript
+└── experiments/          # Multi-seed Arena training, benchmark suite, progress plots & video/live viewer tools
 ```
 
 ```powershell
