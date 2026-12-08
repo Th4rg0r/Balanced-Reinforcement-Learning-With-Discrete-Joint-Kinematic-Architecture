@@ -257,6 +257,9 @@ def test_parallel_multi_seed_logging(tmp_path) -> None:
         assert jsonl_file.exists(), f"Missing {jsonl_file}"
         assert log_file.stat().st_size > 0
         assert jsonl_file.stat().st_size > 0
+        jsonl_lines = [json.loads(line) for line in jsonl_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(jsonl_lines) == 2
+        assert all(isinstance(rec.get("ts"), str) and len(rec["ts"]) == 19 for rec in jsonl_lines)
 
     status_file = out_dir / "training_status.json"
     assert status_file.exists()
@@ -431,4 +434,5 @@ def test_arena_mode_phase_schedule_and_4_seed_cotraining(tmp_path) -> None:
         lines = [json.loads(line) for line in jsonl_f.read_text(encoding="utf-8").splitlines() if line.strip()]
         assert len(lines) == 6
         assert [rec["episode"] for rec in lines] == [1, 2, 3, 4, 5, 6]
+        assert all(isinstance(rec.get("ts"), str) and len(rec["ts"]) == 19 for rec in lines)
 

@@ -833,6 +833,7 @@ def run_single_seed(
         if jsonl_path is not None:
             try:
                 rec = {
+                    "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
                     "seed": seed,
                     "episode": ep,
                     "steps": ep_steps,
@@ -1346,6 +1347,7 @@ def run_arena_training(
         if jp is not None:
             try:
                 rec = {
+                    "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
                     "seed": seed,
                     "episode": ep,
                     "role": summary.get("role", "actor"),
