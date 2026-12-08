@@ -121,7 +121,7 @@ ant_morph:
   action_ema_alpha: 1.0 # 0.35 # smooth early 50ms jitter -> scales to 1.0 at 1000 return
   action_smoothness_coef: 0.0 # 0.05 # smoothness 0.06
   action_smoothness_end_step: 500000
-  forward_reward_weight: 3.0 # 4.0 # training-only agent_reward forward scale (Eval/raw Ant-v5 stays standard 1.0)
+  forward_reward_weight: 3.5 # 4.0 # training-only agent_reward forward scale (Eval/raw Ant-v5 stays standard 1.0)
   ctrl_cost_weight:  0.5 # 0.30     # training-only agent_reward torque cost weight (blends to standard Ant-v5 0.5)
   benchmark_vel_ref: 0.20
   torque_return_ref: 1000.0
@@ -130,12 +130,12 @@ ant_morph:
   vel_std_threshold: 0.0 # 0.20
   vel_shift_factor: 3000.0
   upside_down_time_limit: 2.0
-  upside_down_penalty: 0.0 #25.0
-  min_healthy_vel: 0.0 # 0.05     # training-only: scale healthy_reward by clip(v_x / min_healthy_vel, 0, 1); 0.0 disables
-  stationary_penalty_coef: 0.0 # 0.35  # training-only: extra per-step penalty coef * (1 - vel_gate) fed into MCTS rewards; 0.0 disables
+  upside_down_penalty: 25.0 #25.0
+  min_healthy_vel: 0.06 # 0.05     # training-only: scale healthy_reward by clip(v_x / min_healthy_vel, 0, 1); 0.0 disables
+  stationary_penalty_coef: 0.05 # 0.35  # training-only: extra per-step penalty coef * (1 - vel_gate) fed into MCTS rewards; 0.0 disables
   stationary_vel_window: 20      # steps (~1.0s) of rolling-mean x-velocity used for the velocity gate
-  pure_velocity_reward_mode: false    # pure signed distance/velocity reward up to 1000 raw return, blending to raw_reward by 3000
-  pure_raw_reward_mode: true         # take 100% raw_env_reward from episode 1 (when pure_velocity_reward_mode is false)
+  pure_velocity_reward_mode: true    # pure signed distance/velocity reward up to 1000 raw return, blending to raw_reward by 3000
+  pure_raw_reward_mode: false         # take 100% raw_env_reward from episode 1 (when pure_velocity_reward_mode is false)
   pure_vel_min_threshold: 0.0        # optional speed deadband (m/s) in pure_velocity_reward_mode (0.0 = exact distance scale)
   pure_vel_start_return_ref: 3000.0  # rolling-20 raw return where pure velocity reward begins blending toward raw_reward
   pure_vel_end_return_ref: 6000.0    # rolling-20 raw return where agent_reward reaches 100% raw_reward
