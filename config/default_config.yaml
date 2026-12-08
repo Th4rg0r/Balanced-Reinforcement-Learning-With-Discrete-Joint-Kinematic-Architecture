@@ -76,8 +76,8 @@ la_mcts:
 
 brl:
   num_params: 18
-  param_max: 1000.0
-  budget_max: 8500.0
+  param_max: 150 # 1000.0
+  budget_max: 200 # 8500.0
   cost_min: 0.1
   cost_max: 10.0
   target_win_rate: 0.50
@@ -107,8 +107,8 @@ brl:
   warmup_vel_window: 20         # rolling episode window size for warmup velocity gate
   brl_episodes: 10000
   total_episodes: 10000
-  warmup_limit: 30.0
-  warmup_budget: 90.0
+  warmup_limit: 0.0 #30.0
+  warmup_budget: 0.0 #90.0
 
 ant_morph:
   env_id: "Ant-v5"
@@ -129,13 +129,13 @@ ant_morph:
   forward_return_ref: 5000.0 # rolling-20 raw return at which forward_reward_weight -> 1.0 and ctrl_cost_weight -> 0.5
   vel_std_threshold: 0.0 # 0.20
   vel_shift_factor: 3000.0
-  upside_down_time_limit: 0.5
-  upside_down_penalty: 25.0
+  upside_down_time_limit: 2.0
+  upside_down_penalty: 0.0 #25.0
   min_healthy_vel: 0.0 # 0.05     # training-only: scale healthy_reward by clip(v_x / min_healthy_vel, 0, 1); 0.0 disables
   stationary_penalty_coef: 0.0 # 0.35  # training-only: extra per-step penalty coef * (1 - vel_gate) fed into MCTS rewards; 0.0 disables
   stationary_vel_window: 20      # steps (~1.0s) of rolling-mean x-velocity used for the velocity gate
-  pure_velocity_reward_mode: true    # pure signed distance/velocity reward up to 1000 raw return, blending to raw_reward by 3000
-  pure_raw_reward_mode: false         # take 100% raw_env_reward from episode 1 (when pure_velocity_reward_mode is false)
+  pure_velocity_reward_mode: false    # pure signed distance/velocity reward up to 1000 raw return, blending to raw_reward by 3000
+  pure_raw_reward_mode: true         # take 100% raw_env_reward from episode 1 (when pure_velocity_reward_mode is false)
   pure_vel_min_threshold: 0.0        # optional speed deadband (m/s) in pure_velocity_reward_mode (0.0 = exact distance scale)
   pure_vel_start_return_ref: 3000.0  # rolling-20 raw return where pure velocity reward begins blending toward raw_reward
   pure_vel_end_return_ref: 6000.0    # rolling-20 raw return where agent_reward reaches 100% raw_reward
@@ -166,7 +166,7 @@ run:
   episodes: 0          # 0 = brl.total_episodes
   max_steps: 0         # 0 = ant_morph.max_episode_steps
   device: "cuda"
-  eval_interval: 25     # 0 = min(10, episodes)
+  eval_interval: 75     # 0 = min(10, episodes)
   checkpoint_interval: 500 # Periodic milestone checkpoint interval in episodes
   parallel_seeds: 3
   gpu_mem_fraction: 0.0
