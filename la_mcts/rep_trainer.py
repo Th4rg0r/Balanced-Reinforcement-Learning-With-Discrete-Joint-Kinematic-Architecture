@@ -44,6 +44,22 @@ class SimSiamConsistencyHead(nn.Module):
     def predict(self, p: torch.Tensor) -> torch.Tensor:
         return self.predictor(p)
 
+    def forward_per_sample(
+        self,
+        z_hat: torch.Tensor,
+        z_true: torch.Tensor,
+        target_projector: Optional[nn.Module] = None,
+    ) -> torch.Tensor:
+        """Per-sample hybrid SimSiam cosine + stop-gradient MSE loss of shape (B,)."""
+        p_hat = self.projector(z_hat)
+        q_hat = self.predictor(p_hat)
+        proj = target_projector if target_projector is not None else self.projector
+        with torch.no_grad():
+            p_true = proj(z_true.detach()).detach()
+        cos_sim = F.cosine_similarity(q_hat, p_true, dim=-1, eps=1e-8)
+        mse = (z_hat - z_true.detach()).pow(2).mean(dim=-1)
+        return (1.0 - cos_sim) + self.beta_mse * mse
+
     def forward(
         self,
         z_hat: torch.Tensor,
@@ -51,16 +67,7 @@ class SimSiamConsistencyHead(nn.Module):
         target_projector: Optional[nn.Module] = None,
     ) -> torch.Tensor:
         """Computes hybrid SimSiam negative cosine similarity + stop-gradient MSE loss."""
-        p_hat = self.projector(z_hat)
-        q_hat = self.predictor(p_hat)
-        proj = target_projector if target_projector is not None else self.projector
-        with torch.no_grad():
-            p_true = proj(z_true.detach()).detach()
-
-        cos_sim = F.cosine_similarity(q_hat, p_true, dim=-1, eps=1e-8)
-        cos_loss = (1.0 - cos_sim).mean()
-        mse_loss = F.mse_loss(z_hat, z_true.detach())
-        return cos_loss + self.beta_mse * mse_loss
+        return self.forward_per_sample(z_hat, z_true, target_projector).mean()
 
 
 class FiLMResidualBlock(nn.Module):
@@ -92,8 +99,13 @@ class ModelRepresentationTrainer(nn.Module):
         pred_dim: int = 256,
         beta_mse: float = 1.0,
         latent_ema_decay: float = 0.4,
+        mcts_step_horizon: int = 6,
+        critic_horizon_steps: int = 40,
     ) -> None:
         super().__init__()
+        self.mcts_step_horizon = max(1, int(mcts_step_horizon))
+        self.critic_horizon_steps = int(critic_horizon_steps)
+        self.control_dim = 3 * int(action_dim)
         self.latent_dim = latent_dim
         self.action_dim = action_dim
         self.num_blocks = num_blocks
@@ -103,7 +115,7 @@ class ModelRepresentationTrainer(nn.Module):
 
         # Action encoder producing FiLM modulation parameters (gamma_a, beta_a)
         self.action_emb = nn.Sequential(
-            nn.Linear(action_dim, latent_dim),
+            nn.Linear(self.control_dim, latent_dim),
             nn.SiLU(),
             nn.Linear(latent_dim, 2 * latent_dim),
         )
@@ -125,6 +137,33 @@ class ModelRepresentationTrainer(nn.Module):
             pred_dim=pred_dim,
             beta_mse=beta_mse,
         )
+
+    def _align_control_input(self, control_or_action: torch.Tensor) -> torch.Tensor:
+        """Maps whole-body control sets / flat controls / legacy motor torques to (B, 3 * action_dim)."""
+        x = control_or_action
+        if x.dim() >= 4 or (x.dim() == 3 and x.shape[-1] == 3):
+            if x.dim() == 3:
+                x = x.unsqueeze(0)
+            b = x.shape[0]
+            x = x.reshape(b, -1, 3)
+            n_ank = x.shape[1]
+            if n_ank < self.action_dim:
+                pad = torch.zeros(
+                    b, self.action_dim - n_ank, 3, device=x.device, dtype=x.dtype
+                )
+                x = torch.cat([x, pad], dim=1)
+            else:
+                x = x[:, : self.action_dim]
+            return x.reshape(b, self.control_dim)
+        if x.dim() == 1:
+            x = x.unsqueeze(0)
+        if x.shape[-1] == self.control_dim and self.control_dim != self.action_dim:
+            return x
+        a = self._align_action_dim(x)
+        lifted = torch.stack(
+            [a, a.abs(), (a.abs() < 1e-6).to(dtype=a.dtype)], dim=-1
+        )
+        return lifted.reshape(a.shape[0], self.control_dim)
 
     def _align_action_dim(self, action: torch.Tensor) -> torch.Tensor:
         cur_dim = action.shape[-1]
@@ -151,7 +190,7 @@ class ModelRepresentationTrainer(nn.Module):
         if a_t.dim() == 1:
             a_t = a_t.unsqueeze(0)
 
-        a_t = self._align_action_dim(a_t)
+        a_t = self._align_control_input(a_t)
         film_params = self.action_emb(a_t)
         gamma_a, beta_a = torch.chunk(film_params, 2, dim=-1)
         # Center gamma around 1.0 for stable identity initialization
@@ -200,6 +239,8 @@ class ModelRepresentationTrainer(nn.Module):
         lambda_peak_sep: float = 0.25,
         min_peak_separation: float = 0.40,
         mcts_joint_commands: Optional[torch.Tensor] = None,
+        control_seq: Optional[torch.Tensor] = None,
+        unroll_valid_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """Computes K-step unrolled total loss with SimSiam representation consistency.
 
@@ -289,7 +330,8 @@ class ModelRepresentationTrainer(nn.Module):
         cum_list = [cum_hat]
 
         for k in range(1, unroll_k + 1):
-            z_hat, r_hat = self.forward(z_hat, action_seq[:, k - 1])
+            step_ctrl = control_seq[:, k - 1] if control_seq is not None else action_seq[:, k - 1]
+            z_hat, r_hat = self.forward(z_hat, step_ctrl)
             # MuZero / EfficientZero 0.5 gradient scaling across unroll steps
             z_hat = 0.5 * z_hat + 0.5 * z_hat.detach()
             cum_hat = combine_cumulative_rep(z_hat, cum_hat, alpha=self.latent_ema_decay)
@@ -297,12 +339,19 @@ class ModelRepresentationTrainer(nn.Module):
             cum_list.append(cum_hat)
 
             z_target_k = z_target_seq[:, k - 1, :]
-            loss_rep = loss_rep + self.consistency_head(
+            rep_k = self.consistency_head.forward_per_sample(
                 z_hat, z_target_k, target_projector=target_projector
             )
-            loss_r = loss_r + F.smooth_l1_loss(
-                r_hat.squeeze(-1), reward_seq[:, k - 1], beta=1.0
+            rew_k = F.smooth_l1_loss(
+                r_hat.squeeze(-1), reward_seq[:, k - 1], beta=1.0, reduction="none"
             )
+            if unroll_valid_mask is not None:
+                w_k = unroll_valid_mask[:, k - 1].to(dtype=rep_k.dtype)
+                loss_rep = loss_rep + (rep_k * w_k).sum()
+                loss_r = loss_r + (rew_k * w_k).sum()
+            else:
+                loss_rep = loss_rep + rep_k.mean()
+                loss_r = loss_r + rew_k.mean()
 
         n_steps = unroll_k + 1
         z_seq = torch.stack(z_list, dim=1)  # (B, K+1, D)
@@ -439,7 +488,13 @@ class ModelRepresentationTrainer(nn.Module):
                         .reshape(m_off * k_act_cand, -1)
                     )
                     a_cand_flat = cand_actions.reshape(m_off * k_act_cand, -1)
-                    z_next_pred, r_pred = self.forward(z_off_exp, a_cand_flat)
+                    if jcmd_flat is not None:
+                        ctrl_cand = jcmd_flat[off_idx].reshape(
+                            m_off * k_act_cand, jcmd_flat.size(2), jcmd_flat.size(3), 3
+                        )
+                        z_next_pred, r_pred = self.forward(z_off_exp, ctrl_cand)
+                    else:
+                        z_next_pred, r_pred = self.forward(z_off_exp, a_cand_flat)
                     cum_next_pred = combine_cumulative_rep(
                         z_next_pred, cum_off_exp, alpha=self.latent_ema_decay
                     )
@@ -449,8 +504,14 @@ class ModelRepresentationTrainer(nn.Module):
                         else critic_head
                     )
                     v_next_pred = eval_critic(cum_next_pred).squeeze(-1)
+                    if self.critic_horizon_steps > 0:
+                        stage_disc = max(
+                            0.0, float(self.critic_horizon_steps - self.mcts_step_horizon)
+                        ) / float(self.critic_horizon_steps)
+                    else:
+                        stage_disc = float(gamma) ** self.mcts_step_horizon
                     q_cand = (
-                        r_pred.squeeze(-1) + float(gamma) * v_next_pred
+                        r_pred.squeeze(-1) + float(stage_disc) * v_next_pred
                     ).view(m_off, k_act_cand)
                     # Anchor slot 0 (executed behavior action) with empirical n-step TD target G_t
                     q_cand[:, 0] = 0.5 * target_v_flat[off_idx] + 0.5 * q_cand[:, 0]
@@ -484,8 +545,15 @@ class ModelRepresentationTrainer(nn.Module):
         loss_v = loss_v / float(k_plus_1)
         loss_p = loss_p / float(k_plus_1)
         if unroll_k > 0:
-            loss_r = loss_r / float(unroll_k)
-            loss_rep = loss_rep / float(unroll_k)
+            if unroll_valid_mask is not None:
+                denom_valid = unroll_valid_mask[:, :unroll_k].sum().clamp_min(1.0).to(
+                    dtype=loss_r.dtype
+                )
+                loss_r = loss_r / denom_valid
+                loss_rep = loss_rep / denom_valid
+            else:
+                loss_r = loss_r / float(unroll_k)
+                loss_rep = loss_rep / float(unroll_k)
 
         # L2 weight regularization
         reg_loss = torch.tensor(0.0, device=obs_seq.device, dtype=obs_seq.dtype)

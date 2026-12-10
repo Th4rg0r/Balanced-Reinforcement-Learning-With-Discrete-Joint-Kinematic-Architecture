@@ -33,6 +33,7 @@ class MCTSNode:
         "children",
         "total_visits",
         "v_value",
+        "sampled_controls",
     )
 
     def __init__(
@@ -56,6 +57,12 @@ class MCTSNode:
             sampled_joint_commands
         )
         self.sampled_joint_commands_np: Optional[np.ndarray] = None
+        self.sampled_controls: Optional[torch.Tensor] = None
+        if sampled_joint_commands is not None:
+            try:
+                self.sampled_controls = torch.stack(list(sampled_joint_commands), dim=-1)
+            except Exception:
+                self.sampled_controls = None
         self.chosen_joint_command: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
 
         if sampled_actions is not None and prior_weights is not None:
@@ -117,7 +124,11 @@ class SampledContinuousMCTS:
         root_dirichlet_alpha: float = 0.3,
         root_exploration_fraction: float = 0.0,
         latent_ema_decay: float = 0.4,
+        mcts_step_horizon: int = 6,
+        critic_horizon_steps: int = 40,
     ) -> None:
+        self.mcts_step_horizon = max(1, int(mcts_step_horizon))
+        self.critic_horizon_steps = int(critic_horizon_steps)
         self.actor_head = actor_head
         self.critic_head = critic_head
         self.rep_trainer = rep_trainer
@@ -133,6 +144,15 @@ class SampledContinuousMCTS:
         self.root_dirichlet_alpha = float(root_dirichlet_alpha)
         self.root_exploration_fraction = float(root_exploration_fraction)
         self.latent_ema_decay = float(latent_ema_decay)
+
+    @property
+    def stage_discount(self) -> float:
+        """Horizon-aligned per-stage backup factor (H_V - delta) / H_V (or gamma**delta if H_V <= 0)."""
+        if self.critic_horizon_steps > 0:
+            return max(0.0, float(self.critic_horizon_steps - self.mcts_step_horizon)) / float(
+                self.critic_horizon_steps
+            )
+        return float(self.gamma ** self.mcts_step_horizon)
 
     def _select_action_idx(self, node: MCTSNode, min_max_stats: MinMaxStats) -> int:
         """Selects action index j* in {0, ..., K_act-1} maximizing Sampled PUCT."""
@@ -286,6 +306,7 @@ class SampledContinuousMCTS:
                 parent_states: List[torch.Tensor] = []
                 parent_cum_states: List[torch.Tensor] = []
                 chosen_actions: List[torch.Tensor] = []
+                chosen_controls: List[Optional[torch.Tensor]] = []
                 seen_leaves: set[Tuple[int, int]] = set()
 
                 for _ in range(batch_limit):
@@ -322,6 +343,11 @@ class SampledContinuousMCTS:
                     parent_states.append(parent_node.z_state)
                     parent_cum_states.append(parent_node.z_cum_state)
                     chosen_actions.append(parent_node.sampled_actions[edge_idx])
+                    chosen_controls.append(
+                        parent_node.sampled_controls[edge_idx]
+                        if parent_node.sampled_controls is not None
+                        else None
+                    )
 
                 if not pending_paths:
                     break
@@ -330,7 +356,11 @@ class SampledContinuousMCTS:
                 z_batch = torch.stack(parent_states, dim=0)
                 z_cum_parent_batch = torch.stack(parent_cum_states, dim=0)
                 a_batch = torch.stack(chosen_actions, dim=0)
-                z_next_batch, r_hat_batch = self.rep_trainer(z_batch, a_batch)
+                if all(c is not None for c in chosen_controls):
+                    step_input = torch.stack(chosen_controls, dim=0)  # (B, L, J, 3)
+                else:
+                    step_input = a_batch
+                z_next_batch, r_hat_batch = self.rep_trainer(z_batch, step_input)
                 z_cum_next_batch = combine_cumulative_rep(
                     z_next_batch,
                     z_cum_parent_batch,
@@ -349,6 +379,9 @@ class SampledContinuousMCTS:
                         deterministic_candidates=deterministic,
                     )
                     priors_np = prior_weights_batch.detach().cpu().numpy()
+                    child_jcmds = getattr(self.actor_head, "last_sampled_joint_commands", None)
+                    if child_jcmds is not None and child_jcmds[0].dim() != 4:
+                        child_jcmds = None
                 else:
                     sampled_acts_batch = None
                     priors_np = None
@@ -376,13 +409,23 @@ class SampledContinuousMCTS:
                             prior_weights=priors_np[b_idx],
                             v_value=v_val,
                             z_cum_state=z_cum_next_batch[b_idx],
+                            sampled_joint_commands=(
+                                (
+                                    child_jcmds[0][b_idx],
+                                    child_jcmds[1][b_idx],
+                                    child_jcmds[2][b_idx],
+                                )
+                                if child_jcmds is not None
+                                else None
+                            ),
                         )
                         parent_node.children[edge_idx] = child_node
 
                     # Backpropagate bootstrapped L-k return and convert virtual visit to real visit
                     g_return = v_val
+                    stage_disc = self.stage_discount
                     for node_k, idx_k in reversed(search_path):
-                        g_return = float(node_k.rewards[idx_k]) + self.gamma * g_return
+                        g_return = float(node_k.rewards[idx_k]) + stage_disc * g_return
                         node_k.virtual_counts[idx_k] -= 1
                         n_prev = node_k.visit_counts[idx_k]
                         node_k.q_values[idx_k] = (
@@ -561,8 +604,9 @@ class SampledContinuousMCTS:
                     parent_node.children[edge_idx] = child
 
                     g_ret = v_val
+                    stage_disc = self.stage_discount
                     for node_k, idx_k in reversed(path):
-                        g_ret = float(node_k.rewards[idx_k]) + self.gamma * g_ret
+                        g_ret = float(node_k.rewards[idx_k]) + stage_disc * g_ret
                         n_prev = node_k.visit_counts[idx_k]
                         node_k.q_values[idx_k] = (
                             n_prev * node_k.q_values[idx_k] + g_ret

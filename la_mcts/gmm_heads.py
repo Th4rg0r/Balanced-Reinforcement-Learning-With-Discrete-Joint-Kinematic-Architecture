@@ -36,6 +36,26 @@ class JointReadyDistributionParams:
     stop_logits: torch.Tensor
 
 
+@dataclass
+class WholeBodyControlParams:
+    """Whole-body M-peak (angle, torque) GMM over ALL ankles jointly plus per-ankle stop logits.
+
+    - peak_logits: (B, M) shared mixture logits coupling every ankle's angle and torque
+    - angle_mu / angle_std: (B, M, n_limbs, n_j) pre-tanh Gaussian parameters
+    - torque_mu / torque_std: (B, M, n_limbs, n_j) pre-squash Gaussian parameters
+    - stop_logits: (B, n_limbs, n_j)
+    - per_limb_logits: (B, M, n_limbs)
+    """
+
+    peak_logits: torch.Tensor
+    angle_mu: torch.Tensor
+    angle_std: torch.Tensor
+    torque_mu: torch.Tensor
+    torque_std: torch.Tensor
+    stop_logits: torch.Tensor
+    per_limb_logits: torch.Tensor
+
+
 class TanhMixtureSameFamily:
     """Bijective tanh-squashed Gaussian Mixture Model distribution in [-1, 1]^N.
 
@@ -637,6 +657,108 @@ class MorphologicalLimbHead(nn.Module):
             stop_logits=stop_logits,
         )
 
+    def forward_whole_body_controls(
+        self,
+        z_t: torch.Tensor,
+        limb_kinematics: torch.Tensor,
+        num_joints: int = 2,
+        action_mask: Optional[torch.Tensor] = None,
+    ) -> WholeBodyControlParams:
+        """Unified Encoder-Decoder pass producing M whole-body peaks over all ankles' (angle, torque)."""
+        if z_t.dim() == 1:
+            z_t = z_t.unsqueeze(0)
+        z_flat = z_t.reshape(-1, self.latent_dim)
+        bsz = z_flat.shape[0]
+
+        kin_dim = limb_kinematics.shape[-1]
+        if limb_kinematics.dim() == 2:
+            n_limbs = limb_kinematics.shape[0]
+            kin_flat = limb_kinematics.unsqueeze(0).expand(bsz, n_limbs, kin_dim)
+        else:
+            n_limbs = limb_kinematics.shape[-2]
+            kin_flat = limb_kinematics.reshape(-1, n_limbs, kin_dim)
+            if kin_flat.shape[0] == 1 and bsz > 1:
+                kin_flat = kin_flat.expand(bsz, n_limbs, kin_dim)
+
+        row_nonzero = kin_flat.abs().sum(dim=-1) > 1e-6
+        sample_has_nonzero = row_nonzero.any(dim=-1, keepdim=True)
+        limb_padding_mask = sample_has_nonzero & (~row_nonzero)
+
+        geom_emb = self.encode_kinematics(kin_flat)
+        e_global = self.global_proj(z_flat).unsqueeze(1) + self.global_type_emb
+        e_query = self.kin_proj(geom_emb) + self.limb_type_emb
+        enc_seq = torch.cat([e_global, e_query], dim=1)
+        enc_key_mask: Optional[torch.Tensor] = None
+        if bool(limb_padding_mask.any()):
+            global_valid = torch.zeros((bsz, 1), dtype=torch.bool, device=z_flat.device)
+            enc_key_mask = torch.cat([global_valid, limb_padding_mask], dim=1)
+        memory = self.encoder(enc_seq, src_key_padding_mask=enc_key_mask)
+
+        m_peaks = int(self.num_peaks)
+        pe_full = self.peak_pos_encoder(z_flat.device, z_flat.dtype)  # (1, M_t, 1, D)
+        pe_idx = torch.arange(m_peaks, device=z_flat.device) % pe_full.shape[1]
+        peak_pe = pe_full[:, pe_idx].expand(bsz, m_peaks, n_limbs, self.hidden_dim)
+        limb_exp = e_query.unsqueeze(1).expand(bsz, m_peaks, n_limbs, self.hidden_dim)
+        dec_queries = (
+            self.dec_query_proj(torch.cat([limb_exp, peak_pe], dim=-1)) + limb_exp + peak_pe
+        ).reshape(bsz, m_peaks * n_limbs, self.hidden_dim)
+        dec_out = self.decoder(
+            tgt=dec_queries, memory=memory, memory_key_padding_mask=enc_key_mask
+        )
+        h = self.out_ln(dec_out).view(bsz, m_peaks, n_limbs, self.hidden_dim)
+
+        n_j = min(int(num_joints), int(self.max_joints_per_limb))
+        per_limb_logits = self.weight_head(h).squeeze(-1)  # (B, M, n_limbs)
+        valid_f = (~limb_padding_mask).to(dtype=per_limb_logits.dtype)
+        if action_mask is not None:
+            am = torch.as_tensor(action_mask, dtype=per_limb_logits.dtype, device=z_flat.device)
+            if am.dim() == 1:
+                am = am.unsqueeze(0)
+            tot = n_limbs * n_j
+            if am.shape[-1] < tot:
+                am = torch.cat(
+                    [am, torch.zeros(am.shape[0], tot - am.shape[-1], device=am.device, dtype=am.dtype)],
+                    dim=-1,
+                )
+            am = am[..., :tot].reshape(am.shape[0], n_limbs, n_j)
+            limb_active = (am.sum(dim=-1) > 0).to(dtype=valid_f.dtype)
+            if limb_active.shape[0] == 1 and bsz > 1:
+                limb_active = limb_active.expand(bsz, -1)
+            if bool((valid_f * limb_active).sum(dim=-1).min() > 0):
+                valid_f = valid_f * limb_active
+        valid_f = valid_f.unsqueeze(1)
+        peak_logits = (per_limb_logits * valid_f).sum(dim=-1) / valid_f.sum(dim=-1).clamp_min(1.0)
+
+        angle_mu = 5.0 * torch.tanh(self.angle_mu_head(h)[..., :n_j] / 5.0)
+        angle_std = torch.exp(
+            torch.clamp(
+                self.angle_log_std_head(h)[..., :n_j],
+                min=self.log_std_bounds[0],
+                max=self.log_std_bounds[1],
+            )
+        )
+        torque_mu = 5.0 * torch.tanh(self.torque_mu_head(h)[..., :n_j] / 5.0)
+        torque_std = torch.exp(
+            torch.clamp(
+                self.torque_log_std_head(h)[..., :n_j],
+                min=self.log_std_bounds[0],
+                max=self.log_std_bounds[1],
+            )
+        )
+        stop_logits = self.stop_head(h.mean(dim=1))[..., :n_j]
+
+        self.last_limb_weights = per_limb_logits.detach()
+        self.last_peak_logits = peak_logits.detach()
+        return WholeBodyControlParams(
+            peak_logits=peak_logits,
+            angle_mu=angle_mu,
+            angle_std=angle_std,
+            torque_mu=torque_mu,
+            torque_std=torque_std,
+            stop_logits=stop_logits,
+            per_limb_logits=per_limb_logits,
+        )
+
     @staticmethod
     def angle_norm_to_target_rad(
         angle_norm: torch.Tensor,
@@ -702,10 +824,14 @@ class MultiPeakGMMActorHead(nn.Module):
         num_torque_peaks: Optional[int] = None,
         servo_kp_deg: float = 15.0,
         servo_kd: float = 0.02,
+        marginal_control_mode: bool = False,
+        control_cond_prob_threshold: float = 0.10,
     ) -> None:
         super().__init__()
         self.latent_dim = latent_dim
         self.action_dim = action_dim
+        self.marginal_control_mode = bool(marginal_control_mode)
+        self.control_cond_prob_threshold = float(control_cond_prob_threshold)
         self.num_peaks = num_peaks
         self.num_angle_peaks = int(num_angle_peaks)
         self.num_torque_peaks = int(num_torque_peaks if num_torque_peaks is not None else num_peaks)
@@ -792,6 +918,7 @@ class MultiPeakGMMActorHead(nn.Module):
         self._active_ongoing_torque_pos: Optional[torch.Tensor] = None
         self._active_ongoing_stop_flags: Optional[torch.Tensor] = None
         self._active_hinge_ready_mask: Optional[torch.Tensor] = None
+        self._active_ankle_resample_mask: Optional[torch.Tensor] = None
         nn.init.zeros_(self.limb_head.weight_head.weight)
         nn.init.zeros_(self.limb_head.weight_head.bias)
 
@@ -805,8 +932,10 @@ class MultiPeakGMMActorHead(nn.Module):
         ongoing_stop_flags: Optional[torch.Tensor] = None,
         hinge_ready_mask: Optional[torch.Tensor] = None,
         current_qvels_rad: Optional[torch.Tensor] = None,
+        ankle_resample_mask: Optional[torch.Tensor] = None,
     ) -> None:
         """Sets active per-limb multi-step execution state for MCTS candidate generation."""
+        self._active_ankle_resample_mask = ankle_resample_mask
         self._active_current_angles_rad = current_angles_rad
         self._active_current_qvels_rad = current_qvels_rad
         self._active_joint_ranges_rad = joint_ranges_rad
@@ -979,6 +1108,636 @@ class MultiPeakGMMActorHead(nn.Module):
         if single:
             return log_p_angle.squeeze(0), log_p_torque.squeeze(0)
         return log_p_angle, log_p_torque
+
+    # ------------------------------------------------------------------
+    # Whole-body M-peak (angle, torque) control GMM + marginal/conditional ankle gate
+    # ------------------------------------------------------------------
+    def get_whole_body_control_params(
+        self,
+        z_t: torch.Tensor,
+        temperature: float = 1.0,
+        limb_kinematics: Optional[torch.Tensor] = None,
+        action_mask: Optional[torch.Tensor] = None,
+    ) -> WholeBodyControlParams:
+        """Evaluates the unified whole-body M-peak control GMM for latent z_t of shape (B, D) or (D,)."""
+        if z_t.dim() == 1:
+            z_t = z_t.unsqueeze(0)
+        z_t = z_t.reshape(-1, self.latent_dim)
+        kin = limb_kinematics
+        if kin is None:
+            kin = self.default_limb_kinematics.to(z_t.device)
+        elif not torch.is_tensor(kin):
+            kin = torch.as_tensor(kin, dtype=torch.float32, device=z_t.device)
+        n_j = (
+            self.joints_per_limb
+            if self.joints_per_limb is not None
+            else self.limb_head.max_joints_per_limb
+        )
+        p = self.limb_head.forward_whole_body_controls(
+            z_t, kin, num_joints=n_j, action_mask=action_mask
+        )
+        base = self.logits_net(z_t)  # (B, M)
+        peak_logits = p.peak_logits + base
+        per_limb_logits = p.per_limb_logits + base.unsqueeze(-1)
+        self._last_per_limb_logits = per_limb_logits
+        self.last_limb_weights = p.per_limb_logits.detach()
+        angle_std = p.angle_std
+        torque_std = p.torque_std
+        stop_logits = p.stop_logits
+        if temperature != 1.0 and temperature > 0.0:
+            peak_logits = peak_logits / temperature
+            per_limb_logits = per_limb_logits / temperature
+            stop_logits = stop_logits / temperature
+            std_min = math.exp(self.log_std_bounds[0])
+            std_max = math.exp(self.log_std_bounds[1]) * 2.0
+            scale_t = math.sqrt(temperature)
+            angle_std = torch.clamp(angle_std * scale_t, min=std_min, max=std_max)
+            torque_std = torch.clamp(torque_std * scale_t, min=std_min, max=std_max)
+        return WholeBodyControlParams(
+            peak_logits=peak_logits,
+            angle_mu=p.angle_mu,
+            angle_std=angle_std,
+            torque_mu=p.torque_mu,
+            torque_std=torque_std,
+            stop_logits=stop_logits,
+            per_limb_logits=per_limb_logits,
+        )
+
+    @staticmethod
+    def _ankle_weight(
+        action_mask: Optional[torch.Tensor],
+        bsz: int,
+        n_limbs: int,
+        n_j: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Returns the (B, n_limbs * n_j) active-ankle weight (1 = active, 0 = amputated/padded)."""
+        total_j = n_limbs * n_j
+        if action_mask is None:
+            return torch.ones(bsz, total_j, device=device, dtype=dtype)
+        m_in = torch.as_tensor(action_mask, dtype=dtype, device=device)
+        if m_in.dim() == 1:
+            m_in = m_in.unsqueeze(0)
+        if m_in.shape[-1] < total_j:
+            pad = torch.zeros(m_in.shape[0], total_j - m_in.shape[-1], device=device, dtype=dtype)
+            m_in = torch.cat([m_in, pad], dim=-1)
+        else:
+            m_in = m_in[..., :total_j]
+        if m_in.shape[0] == 1 and bsz > 1:
+            m_in = m_in.expand(bsz, -1)
+        return m_in
+
+    @staticmethod
+    def _whole_body_ell(
+        params: WholeBodyControlParams,
+        angle_norm: torch.Tensor,
+        torque_pos: torch.Tensor,
+        weight: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Per-peak, per-ankle pre-squash control log-density ell (B, K, M, A) and Jacobian (B, K, A).
+
+        angle_norm / torque_pos: (B, K, L, J); weight: (B, A) or (B, K, A).
+        """
+        bsz, k_c, n_l, n_j = angle_norm.shape
+        m_p = params.angle_mu.shape[1]
+        a_safe = torch.clamp(angle_norm, -1.0 + 1e-5, 1.0 - 1e-5)
+        t_safe = torch.clamp(torque_pos, 1e-5, 1.0 - 1e-5)
+        u_a = torch.atanh(a_safe).unsqueeze(2)
+        u_t = torch.atanh(torch.clamp(2.0 * t_safe - 1.0, -1.0 + 1e-5, 1.0 - 1e-5)).unsqueeze(2)
+        mu_a = params.angle_mu.unsqueeze(1)
+        sd_a = params.angle_std.unsqueeze(1)
+        mu_t = params.torque_mu.unsqueeze(1)
+        sd_t = params.torque_std.unsqueeze(1)
+        c = math.log(2.0 * math.pi)
+        ell = -0.5 * (((u_a - mu_a) / sd_a).pow(2) + 2.0 * torch.log(sd_a) + c)
+        ell = ell + (-0.5 * (((u_t - mu_t) / sd_t).pow(2) + 2.0 * torch.log(sd_t) + c))
+        ell = ell.reshape(bsz, k_c, m_p, n_l * n_j)
+        jac = (
+            torch.log(1.0 - a_safe.pow(2) + 1e-6) + torch.log(2.0 * t_safe * (1.0 - t_safe) + 1e-6)
+        ).reshape(bsz, k_c, n_l * n_j)
+        w = weight if weight.dim() == 3 else weight.unsqueeze(1)
+        ell = ell * w.unsqueeze(2)
+        return ell, jac * w
+
+    def evaluate_per_ankle_marginal_and_conditional_log_probs(
+        self,
+        params: WholeBodyControlParams,
+        curr_angle_norm: torch.Tensor,
+        curr_torque_pos: torch.Tensor,
+        other_angle_norm: Optional[torch.Tensor] = None,
+        other_torque_pos: Optional[torch.Tensor] = None,
+        action_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Exact per-ankle (log p_marginal(c_i), log p(c_i | c_-i = other)) with tanh/sigmoid Jacobians.
+
+        Inputs are (B, L, J) or (L, J). Returns two tensors of shape (B, L, J).
+        """
+        def _prep(x: torch.Tensor) -> torch.Tensor:
+            x = torch.as_tensor(x, dtype=params.angle_mu.dtype, device=params.angle_mu.device)
+            if x.dim() == 2:
+                x = x.unsqueeze(0)
+            return x.unsqueeze(1)
+
+        ca, ct = _prep(curr_angle_norm), _prep(curr_torque_pos)
+        oa = ca if other_angle_norm is None else _prep(other_angle_norm)
+        ot = ct if other_torque_pos is None else _prep(other_torque_pos)
+        bsz = params.angle_mu.shape[0]
+        n_l, n_j = ca.shape[-2], ca.shape[-1]
+        if ca.shape[0] == 1 and bsz > 1:
+            ca, ct, oa, ot = (t.expand(bsz, -1, -1, -1) for t in (ca, ct, oa, ot))
+        w = self._ankle_weight(action_mask, bsz, n_l, n_j, ca.device, ca.dtype)
+        ell_c, jac_c = self._whole_body_ell(params, ca, ct, w)
+        ell_o, _ = self._whole_body_ell(params, oa, ot, w)
+        log_pi = F.log_softmax(params.peak_logits, dim=-1).unsqueeze(1).unsqueeze(-1)  # (B,1,M,1)
+        lp_marg = torch.logsumexp(log_pi + ell_c, dim=2) - jac_c
+        loo = ell_o.sum(dim=-1, keepdim=True) - ell_o
+        log_w = F.log_softmax(log_pi + loo, dim=2)
+        lp_cond = torch.logsumexp(log_w + ell_c, dim=2) - jac_c
+        return (
+            lp_marg.squeeze(1).reshape(bsz, n_l, n_j),
+            lp_cond.squeeze(1).reshape(bsz, n_l, n_j),
+        )
+
+    def sequential_gate_ankle_controls(
+        self,
+        params: WholeBodyControlParams,
+        curr_angle_norm: torch.Tensor,
+        curr_torque_pos: torch.Tensor,
+        curr_stop_flags: torch.Tensor,
+        new_angle_norm: torch.Tensor,
+        new_torque_pos: torch.Tensor,
+        new_stop_flags: torch.Tensor,
+        must_resample_mask: torch.Tensor,
+        action_mask: Optional[torch.Tensor] = None,
+        cond_prob_threshold: Optional[float] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Sequential 1-pass ankle gate.
+
+        An ongoing ankle keeps its current control while p(c_i^curr | c_-i^work, z) >=
+        threshold * p_marginal(c_i^curr | z); otherwise it takes the newly sampled control.
+        Ankles flagged in `must_resample_mask` always take the new control. Ongoing ankles are
+        visited in ascending order of their initial conditional/marginal ratio and later ankles
+        condition on the actual kept/changed controls.
+
+        new_*: (B, K, L, J); curr_*: (L, J) / (B, L, J) / (B, K, L, J); must_resample: (L, J) bool.
+        Returns (angle, torque, stop, changed_mask) each (B, K, L, J).
+        """
+        thresh = self.control_cond_prob_threshold if cond_prob_threshold is None else float(cond_prob_threshold)
+        bsz, k_c, n_l, n_j = new_angle_norm.shape
+        device, dtype = new_angle_norm.device, new_angle_norm.dtype
+        a_dim = n_l * n_j
+
+        def _bk(x: torch.Tensor) -> torch.Tensor:
+            x = torch.as_tensor(x, dtype=dtype, device=device)
+            if x.dim() == 2:
+                x = x.unsqueeze(0).unsqueeze(0)
+            elif x.dim() == 3:
+                x = x.unsqueeze(1)
+            return x.expand(bsz, k_c, n_l, n_j)
+
+        c_a, c_t, c_s = _bk(curr_angle_norm), _bk(curr_torque_pos), _bk(curr_stop_flags)
+        w_a, w_t, w_s = new_angle_norm, new_torque_pos, new_stop_flags
+        active = self._ankle_weight(action_mask, bsz, n_l, n_j, device, dtype)  # (B, A)
+        must = torch.as_tensor(must_resample_mask, dtype=torch.bool, device=device).reshape(1, 1, a_dim)
+        ongoing = (~must) & (active.unsqueeze(1) > 0.5)  # (B, K, A)
+        ongoing = ongoing.expand(bsz, k_c, a_dim)
+
+        ell_c, _ = self._whole_body_ell(params, c_a, c_t, active)
+        work_ell, _ = self._whole_body_ell(params, w_a, w_t, active)
+        log_pi = F.log_softmax(params.peak_logits, dim=-1).unsqueeze(1)  # (B,1,M)
+        lp_marg = torch.logsumexp(log_pi.unsqueeze(-1) + ell_c, dim=2)  # (B,K,A)
+        sum_ell = work_ell.sum(dim=-1)  # (B,K,M)
+
+        loo0 = sum_ell.unsqueeze(-1) - work_ell
+        log_w0 = F.log_softmax(log_pi.unsqueeze(-1) + loo0, dim=2)
+        ratio0 = torch.logsumexp(log_w0 + ell_c, dim=2) - lp_marg
+        sort_key = torch.where(ongoing, ratio0, torch.full_like(ratio0, float("inf")))
+        order = torch.argsort(sort_key, dim=-1)  # ascending: most incompatible first
+
+        if thresh <= 0.0:
+            log_thresh = float("-inf")
+        elif thresh >= 1.0:
+            log_thresh = float("inf")
+        else:
+            log_thresh = math.log(thresh)
+
+        f_a = w_a.reshape(bsz, k_c, a_dim).clone()
+        f_t = w_t.reshape(bsz, k_c, a_dim).clone()
+        f_s = w_s.reshape(bsz, k_c, a_dim).clone()
+        cf_a, cf_t, cf_s = c_a.reshape(bsz, k_c, a_dim), c_t.reshape(bsz, k_c, a_dim), c_s.reshape(bsz, k_c, a_dim)
+        kept = torch.zeros(bsz, k_c, a_dim, dtype=torch.bool, device=device)
+        m_p = ell_c.shape[2]
+
+        for step in range(a_dim):
+            a_idx = order[..., step]  # (B,K)
+            idx1 = a_idx.unsqueeze(-1)
+            ong_i = torch.gather(ongoing, -1, idx1).squeeze(-1)
+            if not bool(ong_i.any()):
+                break
+            idx_m = idx1.unsqueeze(2).expand(bsz, k_c, m_p, 1)
+            ell_curr_i = torch.gather(ell_c, 3, idx_m).squeeze(-1)  # (B,K,M)
+            ell_work_i = torch.gather(work_ell, 3, idx_m).squeeze(-1)
+            log_w = F.log_softmax(log_pi + (sum_ell - ell_work_i), dim=-1)
+            lp_cond_i = torch.logsumexp(log_w + ell_curr_i, dim=-1)
+            lp_marg_i = torch.gather(lp_marg, -1, idx1).squeeze(-1)
+            keep = ong_i & ((lp_cond_i - lp_marg_i) >= log_thresh)
+            new_ell_i = torch.where(keep.unsqueeze(-1), ell_curr_i, ell_work_i)
+            work_ell = work_ell.scatter(3, idx_m, new_ell_i.unsqueeze(-1))
+            sum_ell = sum_ell + (new_ell_i - ell_work_i)
+            for flat, cur in ((f_a, cf_a), (f_t, cf_t), (f_s, cf_s)):
+                old_i = torch.gather(flat, -1, idx1).squeeze(-1)
+                cur_i = torch.gather(cur, -1, idx1).squeeze(-1)
+                flat.scatter_(-1, idx1, torch.where(keep, cur_i, old_i).unsqueeze(-1))
+            kept.scatter_(-1, idx1, keep.unsqueeze(-1))
+
+        changed = (active.unsqueeze(1) > 0.5) & (~kept)
+        shape4 = (bsz, k_c, n_l, n_j)
+        return (
+            f_a.reshape(shape4),
+            f_t.reshape(shape4),
+            f_s.reshape(shape4),
+            changed.reshape(shape4),
+        )
+
+    def _resolve_joint_context(
+        self,
+        n_limbs: int,
+        n_j: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        limb_kinematics: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Returns (j_ranges_exp, cur_angles, cur_qvels) broadcastable to (B, K, n_limbs, n_j[, 2])."""
+        if self._active_joint_ranges_rad is not None:
+            j_ranges = self._active_joint_ranges_rad.to(device=device, dtype=dtype)
+            if j_ranges.shape[0] < n_limbs:
+                def_r = self._get_default_joint_ranges_rad(n_limbs, n_j, device, dtype)
+                def_r[: j_ranges.shape[0]] = j_ranges[:, :n_j]
+                j_ranges = def_r
+            else:
+                j_ranges = j_ranges[:n_limbs, :n_j]
+        else:
+            j_ranges = self._get_default_joint_ranges_rad(n_limbs, n_j, device, dtype)
+        mid_r = 0.5 * (j_ranges[..., 0] + j_ranges[..., 1])
+        half_r = torch.clamp(0.5 * (j_ranges[..., 1] - j_ranges[..., 0]), min=1e-6)
+
+        kin_t: Optional[torch.Tensor] = None
+        if limb_kinematics is not None:
+            kin_t = (
+                limb_kinematics.to(device=device, dtype=dtype)
+                if torch.is_tensor(limb_kinematics)
+                else torch.as_tensor(limb_kinematics, dtype=dtype, device=device)
+            )
+        if self._active_current_angles_rad is not None:
+            cur_angles = self._active_current_angles_rad.to(device=device, dtype=dtype)
+            if cur_angles.dim() == 2:
+                cur_angles = cur_angles[:n_limbs, :n_j].unsqueeze(0).unsqueeze(0)
+            elif cur_angles.dim() == 3:
+                cur_angles = cur_angles[:, :n_limbs, :n_j].unsqueeze(1)
+        elif kin_t is not None and kin_t.shape[-1] >= 19 and n_j <= 2:
+            if kin_t.dim() == 2:
+                rn = torch.clamp(kin_t[:n_limbs, 17 : 17 + n_j], -1.0, 1.0)
+                cur_angles = (mid_r + rn * half_r).unsqueeze(0).unsqueeze(0)
+            else:
+                rn = torch.clamp(kin_t[:, :n_limbs, 17 : 17 + n_j], -1.0, 1.0)
+                cur_angles = (mid_r.unsqueeze(0) + rn * half_r.unsqueeze(0)).unsqueeze(1)
+        else:
+            cur_angles = mid_r.unsqueeze(0).unsqueeze(0)
+
+        cur_qvels: Optional[torch.Tensor] = None
+        if self._active_current_qvels_rad is not None:
+            cur_qvels = self._active_current_qvels_rad.to(device=device, dtype=dtype)
+            if cur_qvels.dim() == 2:
+                cur_qvels = cur_qvels[:n_limbs, :n_j].unsqueeze(0).unsqueeze(0)
+            elif cur_qvels.dim() == 3:
+                cur_qvels = cur_qvels[:, :n_limbs, :n_j].unsqueeze(1)
+        elif kin_t is not None and kin_t.shape[-1] >= 22 and n_j <= 2:
+            if kin_t.dim() == 2:
+                qvn = torch.clamp(kin_t[:n_limbs, 20 : 20 + n_j], -0.999, 0.999)
+                cur_qvels = (10.0 * torch.atanh(qvn)).unsqueeze(0).unsqueeze(0)
+            else:
+                qvn = torch.clamp(kin_t[:, :n_limbs, 20 : 20 + n_j], -0.999, 0.999)
+                cur_qvels = (10.0 * torch.atanh(qvn)).unsqueeze(1)
+        return j_ranges.unsqueeze(0).unsqueeze(0), cur_angles, cur_qvels
+
+    def _apply_root_gate(
+        self,
+        params_targ: WholeBodyControlParams,
+        angle_norm: torch.Tensor,
+        torque_pos: torch.Tensor,
+        stop_flags: torch.Tensor,
+        action_mask: Optional[torch.Tensor],
+        n_l: int,
+        n_j: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Applies the sequential marginal/conditional ankle gate against active ongoing controls."""
+        if (
+            self._active_ongoing_angle_norm is None
+            or self._active_ongoing_torque_pos is None
+            or self._active_ongoing_stop_flags is None
+            or self._active_ankle_resample_mask is None
+        ):
+            return angle_norm, torque_pos, stop_flags
+        must = self._active_ankle_resample_mask.to(device=device, dtype=torch.bool)
+        if must.shape[0] < n_l or must.shape[1] < n_j:
+            return angle_norm, torque_pos, stop_flags
+        must = must[:n_l, :n_j]
+        if bool(must.all()):
+            return angle_norm, torque_pos, stop_flags
+        ong_a = self._active_ongoing_angle_norm.to(device=device, dtype=dtype)[:n_l, :n_j]
+        ong_t = self._active_ongoing_torque_pos.to(device=device, dtype=dtype)[:n_l, :n_j]
+        ong_s = self._active_ongoing_stop_flags.to(device=device, dtype=dtype)[:n_l, :n_j]
+        a, t, s, _ = self.sequential_gate_ankle_controls(
+            params_targ,
+            ong_a, ong_t, ong_s,
+            angle_norm, torque_pos, stop_flags,
+            must_resample_mask=must,
+            action_mask=action_mask,
+        )
+        return a, t, s
+
+    def sample_actions_marginal_control(
+        self,
+        z_t: torch.Tensor,
+        k_act: int = 16,
+        temperature: float = 1.0,
+        action_mask: Optional[torch.Tensor] = None,
+        limb_kinematics: Optional[torch.Tensor] = None,
+        committed_peak: Optional[int] = None,
+        mode_commitment_prob: float = 0.0,
+        return_peaks: bool = False,
+        deterministic_candidates: bool = False,
+        include_peak_means: bool = True,
+    ) -> Tuple[torch.Tensor, ...]:
+        """Samples K_act whole-body control combinations (all ankles jointly from one GMM peak)."""
+        single = z_t.dim() == 1
+        if single:
+            z_t = z_t.unsqueeze(0)
+        bsz = z_t.shape[0]
+        device, dtype = z_t.device, z_t.dtype
+
+        params_targ = self.get_whole_body_control_params(
+            z_t, temperature=1.0, limb_kinematics=limb_kinematics, action_mask=action_mask
+        )
+        m_p = params_targ.peak_logits.shape[-1]
+        n_l = params_targ.angle_mu.shape[2]
+        n_j = params_targ.angle_mu.shape[3]
+        ankle_w = self._ankle_weight(action_mask, bsz, n_l, n_j, device, dtype)  # (B, A)
+        n_act = ankle_w.sum(dim=-1).clamp_min(1.0)
+        norm = (0.5 * n_act).clamp_min(1.0).unsqueeze(-1)  # ~ number of active limbs
+        j_ranges_exp, cur_angles, cur_qvels = self._resolve_joint_context(
+            n_l, n_j, device, dtype, limb_kinematics
+        )
+        rank = torch.argsort(params_targ.peak_logits, dim=-1, descending=True)  # (B, M)
+
+        def _gather_peak(t: torch.Tensor, idx_bk: torch.Tensor) -> torch.Tensor:
+            idx = idx_bk.unsqueeze(-1).unsqueeze(-1).expand(bsz, idx_bk.shape[1], n_l, n_j)
+            return torch.gather(t, 1, idx)
+
+        if deterministic_candidates:
+            kk = rank
+            angle_norm = torch.tanh(_gather_peak(params_targ.angle_mu, kk))
+            torque_pos = 0.5 * (torch.tanh(_gather_peak(params_targ.torque_mu, kk)) + 1.0)
+            stop_flags = (
+                (torch.sigmoid(params_targ.stop_logits) > 0.5)
+                .to(dtype=dtype)
+                .unsqueeze(1)
+                .expand(bsz, m_p, n_l, n_j)
+            )
+            pw = torch.gather(F.softmax(params_targ.peak_logits, dim=-1), 1, kk)
+            prior_weights = pw / pw.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            angle_norm, torque_pos, stop_flags = self._apply_root_gate(
+                params_targ, angle_norm, torque_pos, stop_flags, action_mask, n_l, n_j, device, dtype
+            )
+        else:
+            params_prop = (
+                self.get_whole_body_control_params(
+                    z_t, temperature=temperature, limb_kinematics=limb_kinematics, action_mask=action_mask
+                )
+                if (temperature != 1.0 and temperature > 0.0)
+                else params_targ
+            )
+            probs = F.softmax(params_prop.peak_logits, dim=-1)
+            commit_active = (
+                committed_peak is not None and float(mode_commitment_prob) > 0.0 and m_p > 0
+            )
+            if commit_active:
+                c_prob = float(min(max(float(mode_commitment_prob), 0.0), 0.95))
+                oh = F.one_hot(
+                    torch.tensor(int(committed_peak) % m_p, device=device, dtype=torch.long),
+                    num_classes=m_p,
+                ).to(dtype=dtype).view(1, m_p)
+                probs = (1.0 - c_prob) * probs + c_prob * oh
+            kk = torch.multinomial(probs, num_samples=k_act, replacement=True)  # (B, K)
+            anchored = include_peak_means and k_act > m_p
+            if anchored:
+                kk = torch.cat([rank, kk[:, m_p:]], dim=-1)
+            mu_a = _gather_peak(params_prop.angle_mu, kk)
+            sd_a = _gather_peak(params_prop.angle_std, kk)
+            mu_t = _gather_peak(params_prop.torque_mu, kk)
+            sd_t = _gather_peak(params_prop.torque_std, kk)
+            u_a = mu_a + sd_a * torch.randn_like(mu_a)
+            u_t = mu_t + sd_t * torch.randn_like(mu_t)
+            stop_probs = torch.sigmoid(params_prop.stop_logits).unsqueeze(1).expand(bsz, k_act, n_l, n_j)
+            stop_flags = torch.bernoulli(stop_probs)
+            if anchored:
+                u_a[:, :m_p] = _gather_peak(params_targ.angle_mu, rank)
+                u_t[:, :m_p] = _gather_peak(params_targ.torque_mu, rank)
+                stop_flags[:, :m_p] = (
+                    (torch.sigmoid(params_targ.stop_logits) > 0.5)
+                    .to(dtype=dtype)
+                    .unsqueeze(1)
+                    .expand(bsz, m_p, n_l, n_j)
+                )
+            angle_norm = torch.tanh(u_a)
+            torque_pos = torch.clamp(0.5 * (torch.tanh(u_t) + 1.0), min=1e-6, max=1.0 - 1e-6)
+
+            # Marginal/conditional gate: ongoing ankles keep their control unless it became < threshold
+            angle_norm, torque_pos, stop_flags = self._apply_root_gate(
+                params_targ, angle_norm, torque_pos, stop_flags, action_mask, n_l, n_j, device, dtype
+            )
+
+            # Policy-informed PUCT priors from the joint whole-body density
+            ell_t, _ = self._whole_body_ell(params_targ, angle_norm, torque_pos, ankle_w)
+            lp_targ = torch.logsumexp(
+                F.log_softmax(params_targ.peak_logits, dim=-1).unsqueeze(1) + ell_t.sum(dim=-1), dim=-1
+            )  # (B, K)
+            if abs(temperature - 1.0) < 1e-6 and not commit_active:
+                prior_weights = F.softmax(torch.clamp(0.5 * lp_targ / norm, -10.0, 10.0), dim=-1)
+            else:
+                ell_p, _ = self._whole_body_ell(params_prop, angle_norm, torque_pos, ankle_w)
+                lp_prop = torch.logsumexp(
+                    torch.log(probs.clamp_min(1e-8)).unsqueeze(1) + ell_p.sum(dim=-1), dim=-1
+                )
+                prior_weights = F.softmax(
+                    torch.clamp((lp_targ - lp_prop) / norm, -15.0, 15.0), dim=-1
+                )
+
+        motor_torques = MorphologicalLimbHead.compute_motor_torques(
+            angle_norm=angle_norm,
+            torque_pos=torque_pos,
+            stop_flags=stop_flags,
+            current_angles_rad=cur_angles,
+            joint_ranges_rad=j_ranges_exp,
+            hinge_ready_mask=None,
+            current_qvels_rad=cur_qvels,
+            servo_kp_rad=math.radians(self.servo_kp_deg),
+            servo_kd=self.servo_kd,
+        )
+        n_cand_out = motor_torques.shape[1]
+        sampled = motor_torques.reshape(bsz, n_cand_out, n_l * n_j)
+        if sampled.shape[-1] < self.action_dim:
+            pad = torch.zeros(
+                bsz, n_cand_out, self.action_dim - sampled.shape[-1], device=device, dtype=dtype
+            )
+            sampled = torch.cat([sampled, pad], dim=-1)
+        elif sampled.shape[-1] > self.action_dim:
+            sampled = sampled[..., : self.action_dim]
+        if action_mask is not None:
+            mask_b = (
+                action_mask.unsqueeze(1) if action_mask.dim() == sampled.dim() - 1 else action_mask
+            )
+            sampled = sampled * mask_b
+
+        peaks_out = kk.squeeze(0) if single else kk
+        self.last_sampled_peaks = peaks_out.detach()
+        if single:
+            self.last_sampled_joint_commands = (
+                angle_norm.squeeze(0).detach(),
+                torque_pos.squeeze(0).detach(),
+                stop_flags.squeeze(0).detach(),
+            )
+            if return_peaks:
+                return sampled.squeeze(0), prior_weights.squeeze(0), peaks_out
+            return sampled.squeeze(0), prior_weights.squeeze(0)
+        self.last_sampled_joint_commands = (
+            angle_norm.detach(),
+            torque_pos.detach(),
+            stop_flags.detach(),
+        )
+        if return_peaks:
+            return sampled, prior_weights, peaks_out
+        return sampled, prior_weights
+
+    def _compute_log_prob_and_entropy_marginal_control(
+        self,
+        z_t: torch.Tensor,
+        actions: Optional[torch.Tensor] = None,
+        action_mask: Optional[torch.Tensor] = None,
+        temperature: float = 1.0,
+        limb_kinematics: Optional[torch.Tensor] = None,
+        return_mu: bool = False,
+        joint_commands: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, ...]:
+        """Whole-body GMM log-prob (all ankles summed inside each peak before logsumexp) + entropy."""
+        params = self.get_whole_body_control_params(
+            z_t, temperature=temperature, limb_kinematics=limb_kinematics, action_mask=action_mask
+        )
+        bsz = z_t.shape[0]
+        m_p = params.peak_logits.shape[-1]
+        n_l = params.angle_mu.shape[2]
+        n_j = params.angle_mu.shape[3]
+        total_j = n_l * n_j
+        w_ank = self._ankle_weight(action_mask, bsz, n_l, n_j, z_t.device, z_t.dtype)  # (B, A)
+        m_sq = w_ank.view(bsz, n_l, n_j)
+
+        p_pk = F.softmax(params.peak_logits, dim=-1)
+        log_p_pk = F.log_softmax(params.peak_logits, dim=-1)
+        ent_global = -(p_pk * log_p_pk).sum(dim=-1)
+        p_l = F.softmax(params.per_limb_logits, dim=1)
+        ent_limb = -(p_l * F.log_softmax(params.per_limb_logits, dim=1)).sum(dim=1).mean(dim=-1)
+        peak_ent = 0.5 * (ent_global + ent_limb)
+
+        p_s = torch.sigmoid(params.stop_logits).clamp(1e-6, 1.0 - 1e-6)
+        ent_stop = -(p_s * torch.log(p_s) + (1.0 - p_s) * torch.log(1.0 - p_s))
+        std_joint = 0.5 * (params.angle_std + params.torque_std)  # (B, M, L, J)
+        std_mix = (p_pk.view(bsz, m_p, 1, 1) * std_joint).sum(dim=1)  # (B, L, J)
+        gauss_joint = 0.5 * math.log(2.0 * math.pi * math.e) + torch.log(std_mix.clamp_min(1e-6))
+        denom_j = m_sq.sum(dim=(-2, -1)).clamp_min(1.0)
+        mean_std = (std_mix * m_sq).sum(dim=(-2, -1)) / denom_j
+        gauss_ent = (gauss_joint * m_sq).sum(dim=(-2, -1)) / denom_j
+        stop_ent_mean = (ent_stop * m_sq).sum(dim=(-2, -1)) / denom_j
+        total_ent = peak_ent + gauss_ent + 0.25 * stop_ent_mean
+
+        if actions is None and joint_commands is None:
+            return total_ent, peak_ent, mean_std
+
+        if joint_commands is not None:
+            jc = joint_commands.to(device=z_t.device, dtype=z_t.dtype)
+            squeeze_k = jc.dim() == 4
+            if squeeze_k:
+                jc = jc.unsqueeze(1)
+            k_cand = jc.shape[1]
+            if jc.shape[2] < n_l:
+                pad_l = torch.zeros(
+                    bsz, k_cand, n_l - jc.shape[2], jc.shape[3], 3, device=z_t.device, dtype=z_t.dtype
+                )
+                pad_l[..., 1] = 0.5
+                jc = torch.cat([jc, pad_l], dim=2)
+            else:
+                jc = jc[:, :, :n_l]
+            if jc.shape[3] < n_j:
+                pad_j = torch.zeros(
+                    bsz, k_cand, n_l, n_j - jc.shape[3], 3, device=z_t.device, dtype=z_t.dtype
+                )
+                pad_j[..., 1] = 0.5
+                jc = torch.cat([jc, pad_j], dim=3)
+            else:
+                jc = jc[:, :, :, :n_j]
+            target_angle_norm = jc[..., 0]
+            target_torque_pos = jc[..., 1]
+            is_stop = torch.clamp(jc[..., 2], 0.0, 1.0)
+            active_cmd_weight = 1.0 - 0.85 * is_stop
+        else:
+            assert actions is not None
+            squeeze_k = actions.dim() == z_t.dim()
+            act_k = actions.unsqueeze(1) if squeeze_k else actions
+            if act_k.shape[-1] < total_j:
+                a_pad = torch.zeros(
+                    *act_k.shape[:-1], total_j - act_k.shape[-1], device=z_t.device, dtype=z_t.dtype
+                )
+                act_k_use = torch.cat([act_k, a_pad], dim=-1)
+            else:
+                act_k_use = act_k[..., :total_j]
+            a_limbs = act_k_use.view(bsz, -1, n_l, n_j)
+            target_angle_norm = a_limbs
+            target_torque_pos = a_limbs.abs().clamp_min(0.05)
+            is_stop = (a_limbs.abs() < 1e-4).to(dtype=z_t.dtype)
+            active_cmd_weight = torch.ones_like(is_stop)
+            k_cand = a_limbs.shape[1]
+
+        stop_logits_exp = params.stop_logits.unsqueeze(1).expand_as(is_stop)
+        lp_stop_j = -F.binary_cross_entropy_with_logits(stop_logits_exp, is_stop, reduction="none")
+        lp_stop = (lp_stop_j * m_sq.unsqueeze(1)).sum(dim=(-2, -1))  # (B, K)
+
+        weight = (m_sq.unsqueeze(1) * active_cmd_weight).reshape(bsz, -1, total_j)
+        ell, _ = self._whole_body_ell(
+            params,
+            target_angle_norm,
+            torch.clamp(target_torque_pos, 1e-4, 1.0 - 1e-4),
+            weight,
+        )
+        s_peak = ell.sum(dim=-1)  # (B, K, M)
+        lp_gmm = torch.logsumexp(log_p_pk.unsqueeze(1) + s_peak, dim=-1)  # (B, K)
+        lp = 0.5 * lp_gmm + 0.25 * lp_stop
+        if squeeze_k:
+            lp = lp.squeeze(1)
+
+        if not return_mu:
+            return lp, total_ent, peak_ent, mean_std
+
+        mu_flat = params.angle_mu.reshape(bsz, m_p, total_j)
+        if mu_flat.shape[-1] < self.action_dim:
+            pad = torch.zeros(
+                bsz, m_p, self.action_dim - mu_flat.shape[-1], device=z_t.device, dtype=z_t.dtype
+            )
+            mu_flat = torch.cat([mu_flat, pad], dim=-1)
+        elif mu_flat.shape[-1] > self.action_dim:
+            mu_flat = mu_flat[..., : self.action_dim]
+        return lp, total_ent, peak_ent, mean_std, mu_flat
 
     def get_distribution_params(
         self,
@@ -1356,7 +2115,7 @@ class MultiPeakGMMActorHead(nn.Module):
                 u_t[:, :m_t] = targ_mu_t
 
             angle_norm = torch.tanh(u_a)  # (B, K_act, n_limbs, n_j) in (-1, 1)
-            torque_pos = 0.5 * (torch.tanh(u_t) + 1.0)  # (B, K_act, n_limbs, n_j) in (0, 1)
+            torque_pos = torch.clamp(0.5 * (torch.tanh(u_t) + 1.0), min=1e-6, max=1.0 - 1e-6)  # (B, K_act, n_limbs, n_j) in (0, 1)
 
             stop_probs = torch.sigmoid(params_prop.stop_logits).unsqueeze(1).expand(
                 bsz, k_act, n_limbs, n_j
@@ -1503,6 +2262,19 @@ class MultiPeakGMMActorHead(nn.Module):
         When `deterministic_candidates=False` and `include_peak_means=True` with `k_act > num_peaks`,
         anchors the first `num_peaks` candidate slots to `tanh(mu_targ)` alongside stochastic samples.
         """
+        if self.joint_ready_mode and self.marginal_control_mode and self.use_morphological_limbs:
+            return self.sample_actions_marginal_control(
+                z_t=z_t,
+                k_act=k_act,
+                temperature=temperature,
+                action_mask=action_mask,
+                limb_kinematics=limb_kinematics,
+                committed_peak=committed_peak,
+                mode_commitment_prob=mode_commitment_prob,
+                return_peaks=return_peaks,
+                deterministic_candidates=deterministic_candidates,
+                include_peak_means=include_peak_means,
+            )
         if self.joint_ready_mode and self.use_morphological_limbs:
             return self.sample_actions_joint_ready(
                 z_t=z_t,
@@ -1949,6 +2721,16 @@ class MultiPeakGMMActorHead(nn.Module):
         joint_commands: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, ...]:
         """Evaluates pre-tanh GMM log_prob together with entropy stats in a single actor forward pass."""
+        if self.joint_ready_mode and self.marginal_control_mode and self.use_morphological_limbs:
+            return self._compute_log_prob_and_entropy_marginal_control(
+                z_t=z_t,
+                actions=actions,
+                action_mask=action_mask,
+                temperature=temperature,
+                limb_kinematics=limb_kinematics,
+                return_mu=return_mu,
+                joint_commands=joint_commands,
+            )
         if self.joint_ready_mode and self.use_morphological_limbs:
             return self._compute_log_prob_and_entropy_joint_ready(
                 z_t=z_t,
@@ -1985,6 +2767,15 @@ class MultiPeakGMMActorHead(nn.Module):
             peak_entropy: (B,) Categorical entropy over GMM peaks
             mean_std: (B,) mixture-weighted mean action std across active joints
         """
+        if self.joint_ready_mode and self.marginal_control_mode and self.use_morphological_limbs:
+            return self._compute_log_prob_and_entropy_marginal_control(
+                z_t=z_t,
+                actions=None,
+                action_mask=action_mask,
+                temperature=1.0,
+                limb_kinematics=limb_kinematics,
+                return_mu=False,
+            )
         if self.joint_ready_mode and self.use_morphological_limbs:
             return self._compute_log_prob_and_entropy_joint_ready(
                 z_t=z_t,

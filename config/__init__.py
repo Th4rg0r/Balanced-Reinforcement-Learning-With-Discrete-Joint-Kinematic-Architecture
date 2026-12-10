@@ -30,6 +30,10 @@ class LAMCTSConfig:
     servo_kd: float = 0.02
     max_limb_action_steps: int = 0
     action_prob_drop_threshold: float = 0.10
+    marginal_control_mode: bool = True
+    control_cond_prob_threshold: float = 0.10
+    mcts_step_horizon: int = 6
+    critic_horizon_steps: int = 40
     log_std_bounds: Tuple[float, float] = (-1.5, 0.25)
     use_categorical_critic: bool = True
     support_min: int = -150

@@ -602,6 +602,7 @@ def test_per_limb_multi_step_execution_and_all_stop_recalculation():
         angle_tolerance_deg=2.0,
         max_limb_action_steps=0,
         action_prob_drop_threshold=1.0,  # isolate pure angle-arrival & STOP wakeup logic here
+        marginal_control_mode=False,
     )
     agent = LatentActionMCTSAgent(config=cfg, device="cpu")
     agent.set_episode_context(tweak_vector=np.zeros(18))
@@ -688,6 +689,7 @@ def test_dynamic_prob_drop_recalculation_and_mcts_skip(monkeypatch):
         angle_tolerance_deg=5.0,
         max_limb_action_steps=0,
         action_prob_drop_threshold=0.10,
+        marginal_control_mode=False,
     )
     agent = LatentActionMCTSAgent(config=cfg, device="cpu")
     agent.set_episode_context(tweak_vector=np.zeros(18))
@@ -962,3 +964,229 @@ def test_deterministic_eval_to_disciple_unroll_shape_safety():
 
 
 
+
+
+def _bf_ell(params, m, l, j, a, t):
+    """Brute-force pre-squash 2D control log-density of ankle (l, j) under peak m."""
+    ua = torch.atanh(torch.clamp(torch.as_tensor(a), -1 + 1e-5, 1 - 1e-5))
+    ut = torch.atanh(torch.clamp(2.0 * torch.clamp(torch.as_tensor(t), 1e-5, 1 - 1e-5) - 1.0, -1 + 1e-5, 1 - 1e-5))
+    da = torch.distributions.Normal(params.angle_mu[0, m, l, j], params.angle_std[0, m, l, j])
+    dt = torch.distributions.Normal(params.torque_mu[0, m, l, j], params.torque_std[0, m, l, j])
+    return da.log_prob(ua) + dt.log_prob(ut)
+
+
+def test_whole_body_marginal_and_conditional_control_densities():
+    """Closed-form marginal / leave-one-out conditional densities match brute force; grads flow."""
+    torch.manual_seed(0)
+    actor = MultiPeakGMMActorHead(
+        latent_dim=32,
+        action_dim=8,
+        num_peaks=3,
+        joints_per_limb=2,
+        joint_ready_mode=True,
+        marginal_control_mode=True,
+    )
+    kin = torch.zeros((4, 27), dtype=torch.float32)
+    kin[:, 11:13] = 0.35
+    z = torch.rand(1, 32, requires_grad=True)
+    params = actor.get_whole_body_control_params(z, limb_kinematics=kin)
+    assert params.peak_logits.shape == (1, 3)
+    assert params.angle_mu.shape == (1, 3, 4, 2)
+    assert params.torque_std.shape == (1, 3, 4, 2)
+    assert params.stop_logits.shape == (1, 4, 2)
+
+    curr_a = torch.empty(1, 4, 2).uniform_(-0.8, 0.8)
+    curr_t = torch.empty(1, 4, 2).uniform_(0.2, 0.9)
+    oth_a = torch.empty(1, 4, 2).uniform_(-0.8, 0.8)
+    oth_t = torch.empty(1, 4, 2).uniform_(0.2, 0.9)
+    lp_m, lp_c = actor.evaluate_per_ankle_marginal_and_conditional_log_probs(
+        params, curr_a, curr_t, oth_a, oth_t
+    )
+    assert lp_m.shape == (1, 4, 2) and lp_c.shape == (1, 4, 2)
+
+    log_pi = torch.log_softmax(params.peak_logits[0], dim=-1)
+    for l in range(4):
+        for j in range(2):
+            ca, ct = curr_a[0, l, j], curr_t[0, l, j]
+            jac = torch.log(1 - ca.clamp(-1 + 1e-5, 1 - 1e-5) ** 2 + 1e-6) + torch.log(
+                2 * ct.clamp(1e-5, 1 - 1e-5) * (1 - ct.clamp(1e-5, 1 - 1e-5)) + 1e-6
+            )
+            marg = torch.logsumexp(
+                torch.stack([log_pi[m] + _bf_ell(params, m, l, j, ca, ct) for m in range(3)]), dim=0
+            ) - jac
+            post = []
+            for m in range(3):
+                s = log_pi[m]
+                for l2 in range(4):
+                    for j2 in range(2):
+                        if (l2, j2) != (l, j):
+                            s = s + _bf_ell(params, m, l2, j2, oth_a[0, l2, j2], oth_t[0, l2, j2])
+                post.append(s)
+            log_w = torch.log_softmax(torch.stack(post), dim=0)
+            cond = torch.logsumexp(
+                torch.stack([log_w[m] + _bf_ell(params, m, l, j, ca, ct) for m in range(3)]), dim=0
+            ) - jac
+            assert torch.allclose(lp_m[0, l, j], marg, atol=1e-4)
+            assert torch.allclose(lp_c[0, l, j], cond, atol=1e-4)
+
+    # Amputation mask invariance: masked ankles never influence active ankles' conditionals
+    mask = torch.tensor([1, 1, 1, 1, 1, 1, 0, 0], dtype=torch.float32)
+    oth_a2 = oth_a.clone()
+    oth_a2[0, 3, :] = 0.9
+    _, c1 = actor.evaluate_per_ankle_marginal_and_conditional_log_probs(
+        params, curr_a, curr_t, oth_a, oth_t, action_mask=mask
+    )
+    _, c2 = actor.evaluate_per_ankle_marginal_and_conditional_log_probs(
+        params, curr_a, curr_t, oth_a2, oth_t, action_mask=mask
+    )
+    assert torch.allclose(c1[:, :3], c2[:, :3], atol=1e-5)
+
+    # Joint whole-body policy gradients
+    z2 = torch.rand(2, 32, requires_grad=True)
+    sampled, priors = actor.sample_actions(z2, k_act=6, limb_kinematics=kin)
+    assert sampled.shape == (2, 6, 8) and priors.shape == (2, 6)
+    assert torch.allclose(priors.sum(dim=-1), torch.ones(2), atol=1e-5)
+    jc = torch.stack(actor.last_sampled_joint_commands, dim=-1)
+    lp, tot_ent, peak_ent, mean_std, mu_flat = actor.compute_log_prob_pre_tanh_and_entropy(
+        z2, sampled, limb_kinematics=kin, return_mu=True, joint_commands=jc
+    )
+    assert lp.shape == (2, 6) and mu_flat.shape == (2, 3, 8)
+    (-(lp.mean() + 0.1 * tot_ent.mean())).backward()
+    assert z2.grad is not None and float(z2.grad.abs().sum()) > 0.0
+    for head_mod in (actor.limb_head.angle_mu_head, actor.limb_head.torque_mu_head, actor.limb_head.stop_head):
+        assert any(p.grad is not None and float(p.grad.abs().sum()) > 0.0 for p in head_mod.parameters())
+
+
+def test_sequential_one_pass_ankle_gating_10_percent_threshold():
+    """The sequential gate matches an independent step-by-step reference and obeys the threshold."""
+    from la_mcts.gmm_heads import WholeBodyControlParams
+
+    torch.manual_seed(3)
+    actor = MultiPeakGMMActorHead(
+        latent_dim=16, action_dim=8, num_peaks=3, joints_per_limb=2, joint_ready_mode=True,
+        marginal_control_mode=True,
+    )
+    m_p, n_l, n_j = 3, 4, 2
+    params = WholeBodyControlParams(
+        peak_logits=torch.randn(1, m_p),
+        angle_mu=torch.randn(1, m_p, n_l, n_j) * 1.5,
+        angle_std=torch.empty(1, m_p, n_l, n_j).uniform_(0.2, 0.6),
+        torque_mu=torch.randn(1, m_p, n_l, n_j),
+        torque_std=torch.empty(1, m_p, n_l, n_j).uniform_(0.2, 0.6),
+        stop_logits=torch.zeros(1, n_l, n_j),
+        per_limb_logits=torch.zeros(1, m_p, n_l),
+    )
+    curr_a = torch.empty(n_l, n_j).uniform_(-0.9, 0.9)
+    curr_t = torch.empty(n_l, n_j).uniform_(0.1, 0.9)
+    curr_s = torch.zeros(n_l, n_j)
+    new_a = torch.empty(1, 5, n_l, n_j).uniform_(-0.9, 0.9)
+    new_t = torch.empty(1, 5, n_l, n_j).uniform_(0.1, 0.9)
+    new_s = torch.zeros(1, 5, n_l, n_j)
+    must = torch.zeros(n_l, n_j, dtype=torch.bool)
+    must[0, 0] = True
+
+    for thresh in (0.10, 0.5):
+        out_a, out_t, _, changed = actor.sequential_gate_ankle_controls(
+            params, curr_a, curr_t, curr_s, new_a, new_t, new_s, must, cond_prob_threshold=thresh
+        )
+        assert out_a.shape == (1, 5, n_l, n_j)
+        for k in range(5):
+            work_a, work_t = new_a[:, k].clone(), new_t[:, k].clone()
+
+            def ratio(i, work_a=work_a, work_t=work_t):
+                l, j = divmod(i, n_j)
+                m_, c_ = actor.evaluate_per_ankle_marginal_and_conditional_log_probs(
+                    params, curr_a.unsqueeze(0), curr_t.unsqueeze(0), work_a, work_t
+                )
+                return float(c_[0, l, j] - m_[0, l, j])
+
+            ongoing = [i for i in range(n_l * n_j) if not bool(must.reshape(-1)[i])]
+            order = sorted(ongoing, key=ratio)
+            kept = set()
+            for i in order:
+                l, j = divmod(i, n_j)
+                if ratio(i) >= math.log(thresh):
+                    work_a[0, l, j] = curr_a[l, j]
+                    work_t[0, l, j] = curr_t[l, j]
+                    kept.add(i)
+            assert torch.allclose(out_a[0, k], work_a[0], atol=1e-6)
+            assert torch.allclose(out_t[0, k], work_t[0], atol=1e-6)
+            # must-resample ankle always takes the new control
+            assert torch.allclose(out_a[0, k, 0, 0], new_a[0, k, 0, 0])
+            for i in range(n_l * n_j):
+                l, j = divmod(i, n_j)
+                assert bool(changed[0, k, l, j]) == (i not in kept)
+
+    # thresh <= 0 keeps every ongoing ankle; thresh >= 1 changes every ankle
+    out_a, _, _, changed = actor.sequential_gate_ankle_controls(
+        params, curr_a, curr_t, curr_s, new_a, new_t, new_s, must, cond_prob_threshold=0.0
+    )
+    assert not bool(changed.reshape(1, 5, -1)[..., 1:].any())
+    assert torch.allclose(out_a[0, 0, 1:], curr_a[1:])
+    out_a, _, _, changed = actor.sequential_gate_ankle_controls(
+        params, curr_a, curr_t, curr_s, new_a, new_t, new_s, must, cond_prob_threshold=1.0
+    )
+    assert bool(changed.all())
+    assert torch.allclose(out_a, new_a)
+
+
+def test_marginal_mode_agent_skips_and_triggers_mcts(monkeypatch):
+    """Agent skips MCTS while all ongoing ankles are compatible and triggers it on arrival / <threshold."""
+    cfg = LAMCTSConfig(
+        obs_dim=27, max_action_dim=8, n_sim=4, k_act=4,
+        joint_ready_mode=True, marginal_control_mode=True,
+        angle_tolerance_deg=2.0, max_limb_action_steps=0,
+        control_cond_prob_threshold=0.0,
+    )
+    agent = LatentActionMCTSAgent(config=cfg, device="cpu")
+    agent.set_episode_context(tweak_vector=np.zeros(18))
+    calls = {"n": 0}
+    orig = agent.mcts.search
+
+    def counted(*a, **k):
+        calls["n"] += 1
+        return orig(*a, **k)
+
+    monkeypatch.setattr(agent.mcts, "search", counted)
+
+    obs = np.zeros(27, dtype=np.float32)
+    for l_idx in range(4):
+        obs[5 + 2 * l_idx] = 0.0
+        obs[5 + 2 * l_idx + 1] = math.radians(50.0)
+    act = agent.select_action(obs, deterministic=False)
+    assert calls["n"] == 1 and agent._last_mcts_executed is True
+    assert np.all(np.isfinite(act)) and act.shape == (8,)
+
+    # All ankles moving toward far targets, threshold 0 -> never changed -> MCTS skipped
+    agent._limb_target_angle_rad[:, 0] = math.radians(25.0)
+    agent._limb_target_angle_rad[:, 1] = math.radians(70.0)
+    agent._limb_start_angle_rad[:, 0] = 0.0
+    agent._limb_start_angle_rad[:, 1] = math.radians(50.0)
+    agent._limb_torque_mag[:, :] = 0.6
+    agent._limb_stop_flag[:, :] = False
+    agent._hinge_ready[:, :] = False
+    agent._ankle_waiting_stop[:, :] = False
+    calls["n"] = 0
+    act = agent.select_action(obs, deterministic=False)
+    assert calls["n"] == 0 and agent._last_mcts_executed is False
+    assert not np.any(agent._last_ankle_resample_mask[:4])
+
+    # One ankle (limb 1, ankle 1) arrives at its target -> MCTS triggered for that ankle
+    obs2 = obs.copy()
+    obs2[5 + 2 * 1 + 1] = math.radians(70.0)
+    act = agent.select_action(obs2, deterministic=False)
+    assert calls["n"] == 1 and agent._last_mcts_executed is True
+    assert bool(agent._last_ankle_resample_mask[1, 1]) is True
+
+    # Threshold 1.0 -> any ongoing ankle counts as incompatible -> MCTS triggered without arrival
+    agent.cfg.control_cond_prob_threshold = 1.0
+    agent._limb_target_angle_rad[:, 0] = math.radians(25.0)
+    agent._limb_target_angle_rad[:, 1] = math.radians(70.0)
+    agent._limb_start_angle_rad[:, 0] = 0.0
+    agent._limb_start_angle_rad[:, 1] = math.radians(50.0)
+    agent._hinge_ready[:, :] = False
+    agent._ankle_waiting_stop[:, :] = False
+    agent._limb_stop_flag[:, :] = False
+    calls["n"] = 0
+    agent.select_action(obs, deterministic=False)
+    assert calls["n"] == 1

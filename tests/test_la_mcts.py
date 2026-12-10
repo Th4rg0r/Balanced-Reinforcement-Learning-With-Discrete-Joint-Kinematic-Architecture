@@ -669,14 +669,18 @@ def test_needle_point_d_critic_warmup_and_config_defaults() -> None:
     assert sys_cfg.ant_morph.pure_raw_reward_mode is True
     assert sys_cfg.ant_morph.pure_raw_reward is True
     assert np.isclose(sys_cfg.ant_morph.pure_vel_min_threshold, 0.0)
-    assert np.isclose(sys_cfg.ant_morph.pure_vel_start_return_ref, 1000.0)
-    assert np.isclose(sys_cfg.ant_morph.pure_vel_end_return_ref, 3000.0)
+    assert np.isclose(sys_cfg.ant_morph.pure_vel_start_return_ref, 3000.0)
+    assert np.isclose(sys_cfg.ant_morph.pure_vel_end_return_ref, 6000.0)
     assert np.isclose(sys_cfg.la_mcts.lambda_peak_ent, 0.08)
     assert np.isclose(sys_cfg.la_mcts.lambda_peak_sep, 0.15)
     assert sys_cfg.la_mcts.k_act >= 4
     assert sys_cfg.la_mcts.critic_warmup_steps == 5000
+    assert sys_cfg.la_mcts.marginal_control_mode is True
+    assert np.isclose(sys_cfg.la_mcts.control_cond_prob_threshold, 0.10)
+    assert sys_cfg.la_mcts.mcts_step_horizon == 6
+    assert sys_cfg.la_mcts.critic_horizon_steps == 40
     assert sys_cfg.brl.warmup_episodes == 150
-    assert np.isclose(sys_cfg.brl.warmup_target_velocity, 2.5)
+    assert np.isclose(sys_cfg.brl.warmup_target_velocity, 1.5)
     assert sys_cfg.brl.warmup_vel_window == 20
 
 
@@ -857,3 +861,101 @@ def test_balancer_slew_rate_and_low_win_gating() -> None:
 
 
 
+
+
+def test_multi_step_control_mapper_and_40_step_horizon_critic() -> None:
+    """Delta-step control-set mapper, strided replay, H_V-step critic targets, horizon-aligned backup."""
+    from la_mcts.agent import EpisodeTrajectory, TrajectoryReplayBuffer
+
+    torch.manual_seed(5)
+    np.random.seed(5)
+
+    # 1) Horizon-aligned stage discount (H_V - delta) / H_V
+    actor = MultiPeakGMMActorHead(latent_dim=32, action_dim=4, num_peaks=3)
+    critic = SupportCriticHead(latent_dim=32, use_categorical=False)
+    rep = ModelRepresentationTrainer(latent_dim=32, action_dim=4, num_blocks=1, proj_dim=32, pred_dim=32)
+    for delta, expected in ((5, 35.0 / 40.0), (6, 34.0 / 40.0)):
+        mcts = SampledContinuousMCTS(
+            actor_head=actor, critic_head=critic, rep_trainer=rep, n_sim=4, k_act=4,
+            mcts_step_horizon=delta, critic_horizon_steps=40,
+        )
+        assert np.isclose(mcts.stage_discount, expected)
+
+    # 2) 40-step critic targets: terminated (exact, no tail) vs truncated (tail bootstrap)
+    buf = TrajectoryReplayBuffer(
+        unroll_steps=2, mcts_step_horizon=5, critic_horizon_steps=40, obs_dim=27, max_action_dim=8
+    )
+    T = 50
+
+    def _traj(terminated: bool, truncated: bool) -> EpisodeTrajectory:
+        return EpisodeTrajectory(
+            obs=[np.random.randn(27).astype(np.float32) for _ in range(T)],
+            actions=[np.zeros(8, dtype=np.float32) for _ in range(T)],
+            rewards=[1.0 for _ in range(T)],
+            mcts_values=[10.0 for _ in range(T)],
+            mcts_policy_samples=[np.zeros((4, 8), dtype=np.float32) for _ in range(T)],
+            mcts_policy_weights=[np.full(4, 0.25, dtype=np.float32) for _ in range(T)],
+            context=np.zeros(18, dtype=np.float32),
+            action_mask=np.ones(8, dtype=np.float32),
+            executed_controls=[np.full((4, 2, 3), 0.1, dtype=np.float32) for _ in range(T)],
+            terminated=terminated,
+            truncated=truncated,
+        )
+
+    fell = _traj(True, False)
+    assert np.isclose(buf.compute_td_target(fell, 0), 40.0)
+    assert np.isclose(buf.compute_td_target(fell, 30), 20.0)  # zero reward after the fall
+    timed_out = _traj(False, True)
+    assert np.isclose(buf.compute_td_target(timed_out, 0), 40.0)
+    assert np.isclose(buf.compute_td_target(timed_out, 30), 20.0 + (20.0 / 40.0) * 10.0)
+
+    # 3) Strided unroll windows with stage rewards, executed controls and validity mask
+    buf.add_trajectory(fell)
+    out = buf.sample_unroll_batch(
+        6, torch.device("cpu"), return_joint_commands=True, return_controls=True
+    )
+    obs_seq, act_seq, rew_seq = out[0], out[1], out[2]
+    ctrl_seq, valid = out[-2], out[-1]
+    assert obs_seq.shape == (6, 3, 27) and act_seq.shape == (6, 2, 8)
+    assert ctrl_seq is not None and ctrl_seq.shape == (6, 2, 4, 2, 3)
+    assert valid.shape == (6, 2)
+    full = valid > 0.5
+    assert torch.all(rew_seq[full] <= 5.0 + 1e-6)
+    assert torch.all(rew_seq[full & (rew_seq > 0)] >= 1.0 - 1e-6)
+
+    # 4) Mapper takes control sets (and legacy motor torques) and predicts z_{t+delta}, R_stage
+    mapper = ModelRepresentationTrainer(
+        latent_dim=32, action_dim=8, num_blocks=1, proj_dim=32, pred_dim=32,
+        mcts_step_horizon=6, critic_horizon_steps=40,
+    )
+    z = torch.rand(5, 32)
+    z_next, r_hat = mapper(z, torch.rand(5, 4, 2, 3))
+    assert z_next.shape == (5, 32) and r_hat.shape == (5, 1)
+    z_next_legacy, _ = mapper(z, torch.rand(5, 8))
+    assert z_next_legacy.shape == (5, 32)
+
+    # 5) Agent trains end-to-end on strided control-set unrolls and loads legacy rep_trainer checkpoints
+    cfg = LAMCTSConfig(
+        obs_dim=27, max_action_dim=8, latent_dim=32, d_model=32, n_heads=2, l_enc=1, l_dyn=1,
+        proj_dim=32, pred_dim=32, n_sim=4, k_act=4, unroll_steps=2, batch_size=4,
+        mcts_step_horizon=5, critic_horizon_steps=40,
+    )
+    agent = LatentActionMCTSAgent(config=cfg, device=torch.device("cpu"))
+    agent.set_episode_context(tweak_vector=np.zeros(18, dtype=np.float32))
+    obs = np.zeros(27, dtype=np.float32)
+    for step in range(12):
+        act = agent.select_action(obs, deterministic=False)
+        agent.observe_transition(obs, act, 1.0, obs, step == 11, False, {})
+    traj = agent.replay_buffer.trajectories[0]
+    assert len(traj.executed_controls) == 12 and traj.executed_controls[0] is not None
+    assert traj.terminated is True
+    metrics = agent.train_step()
+    assert np.isfinite(metrics["loss_total"])
+
+    sd = agent.state_dict()
+    w = sd["rep_trainer"]["action_emb.0.weight"]
+    sd["rep_trainer"]["action_emb.0.weight"] = w[:, :8].clone()
+    agent2 = LatentActionMCTSAgent(config=cfg, device=torch.device("cpu"))
+    agent2.load_state_dict(sd)
+    assert torch.allclose(agent2.rep_trainer.action_emb[0].weight[:, :8], w[:, :8])
+    assert float(agent2.rep_trainer.action_emb[0].weight[:, 8:].abs().sum()) == 0.0
