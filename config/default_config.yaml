@@ -80,8 +80,8 @@ la_mcts:
 
 brl:
   num_params: 18
-  param_max: 150 # 1000.0
-  budget_max: 200 # 8500.0
+  param_max: 1000.0 # 1000.0
+  budget_max: 8500.0 # 8500.0
   cost_min: 0.1
   cost_max: 10.0
   target_win_rate: 0.50
@@ -111,8 +111,8 @@ brl:
   warmup_vel_window: 20         # rolling episode window size for warmup velocity gate
   brl_episodes: 10000
   total_episodes: 10000
-  warmup_limit: 0.0 #30.0
-  warmup_budget: 0.0 #90.0
+  warmup_limit: 30.0 #30.0
+  warmup_budget: 90.0 #90.0
 
 ant_morph:
   env_id: "Ant-v5"
