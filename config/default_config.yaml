@@ -9,12 +9,12 @@ la_mcts:
   joint_ready_mode: true
   joint_ready_require_all_ankles: true
   num_angle_peaks: 2
-  num_torque_peaks: 4
-  num_peaks: 4
+  num_torque_peaks: 6
+  num_peaks: 6
   angle_tolerance_deg: 5.0
   servo_kp_deg: 15.0
   servo_kd: 0.02
-  max_limb_action_steps: 0
+  max_limb_action_steps: 18
   action_prob_drop_threshold: 0.10
   marginal_control_mode: true
   control_cond_prob_threshold: 0.10
@@ -22,25 +22,25 @@ la_mcts:
   critic_horizon_steps: 40
   log_std_bounds: [-2.0, -0.15]
   use_categorical_critic: true
-  support_min: -150
-  support_max: 150
-  num_bins: 301
+  support_min: -30
+  support_max: 60
+  num_bins: 181
   gamma: 0.99
   td_steps: 5
   target_tau: 0.01
   l_dyn: 3
   proj_dim: 512
   pred_dim: 256
-  unroll_steps: 5
+  unroll_steps: 3
   lambda_rep: 2.0
   beta_mse: 1.0
-  lambda_v: 0.5
+  lambda_v: 1.0
   lambda_r: 1.0
   lambda_p: 1.0
   lambda_ent: 0.015
   c_reg: 0.0001
-  n_sim: 50
-  n_sim_eval: 100
+  n_sim: 32
+  n_sim_eval: 64
   k_act: 16
   c_1: 1.35
   c_2: 19652.0
@@ -58,7 +58,7 @@ la_mcts:
   exploration_boost_max: 1.25
   latent_noise_std: 0.02
   latent_noise_std_end: 0.0
-  mode_hold_steps: 4
+  mode_hold_steps: 2
   mode_commitment_prob: 0.20
   lambda_peak_ent: 0.08
   lambda_peak_ent_end: 0.01
@@ -66,17 +66,17 @@ la_mcts:
   lambda_peak_sep: 0.15
   lambda_peak_sep_end: 0.03
   min_peak_separation: 0.35
-  critic_warmup_steps: 5000
-  lr: 0.00005
+  critic_warmup_steps: 3000
+  lr: 0.00015
   batch_size: 128
   buffer_capacity: 50000
   context_dim: 18
   history_len: 6
-  latent_ema_decay: 0.4
+  latent_ema_decay: 0.25
   reanalyze_ratio: 0.25
-  train_every_steps: 50     # agent update every N env steps (0 = auto: max_steps // 2)
-  reanalyze_every: 4        # Reanalyze every N episodes (0 = off)
-  reanalyze_states: 4       # states refreshed per Reanalyze pass
+  train_every_steps: 40     # agent update every N env steps (0 = auto: max_steps // 2)
+  reanalyze_every: 2        # Reanalyze every N episodes (0 = off)
+  reanalyze_states: 8       # states refreshed per Reanalyze pass
 
 brl:
   num_params: 18
@@ -89,7 +89,7 @@ brl:
   tau_s: 500.0
   initial_r_ref: 0.0
   benchmark_r_ref: 6169.54
-  min_win_velocity: 0.05    # minimum mean x_velocity (m/s) required to count as a WIN (0.0 disables)
+  min_win_velocity: 0.15    # minimum mean x_velocity (m/s) required to count as a WIN (0.0 disables)
   r_ref_target_mult: 1.02   # multiplier on episode_return when raising r_ref (>1.0 keeps duel challenging)
   window_k_w: 20
   alpha_eq: 10.0
@@ -134,7 +134,7 @@ ant_morph:
   vel_std_threshold: 0.0 # 0.20
   vel_shift_factor: 3000.0
   upside_down_time_limit: 2.0
-  upside_down_penalty: 25.0 #25.0
+  upside_down_penalty: 0.0 #25.0
   min_healthy_vel: 0.00 # 0.05     # training-only: scale healthy_reward by clip(v_x / min_healthy_vel, 0, 1); 0.0 disables
   stationary_penalty_coef: 0.00 # 0.35  # training-only: extra per-step penalty coef * (1 - vel_gate) fed into MCTS rewards; 0.0 disables
   stationary_vel_window: 20      # steps (~1.0s) of rolling-mean x-velocity used for the velocity gate
@@ -170,7 +170,7 @@ run:
   episodes: 0          # 0 = brl.total_episodes
   max_steps: 0         # 0 = ant_morph.max_episode_steps
   device: "cuda"
-  eval_interval: 50     # 0 = min(10, episodes)
+  eval_interval: 75     # 0 = min(10, episodes)
   checkpoint_interval: 500 # Periodic milestone checkpoint interval in episodes
   parallel_seeds: 3
   gpu_mem_fraction: 0.0

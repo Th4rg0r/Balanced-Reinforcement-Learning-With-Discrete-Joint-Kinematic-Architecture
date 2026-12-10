@@ -586,7 +586,7 @@ def test_per_limb_multi_step_execution_and_all_stop_recalculation():
 
     sys_cfg = load_config("config/default_config.yaml")
     assert sys_cfg.la_mcts.joint_ready_mode is True
-    assert sys_cfg.la_mcts.max_limb_action_steps == 0
+    assert sys_cfg.la_mcts.max_limb_action_steps == 18
     assert sys_cfg.la_mcts.action_prob_drop_threshold == pytest.approx(0.10)
     assert sys_cfg.ant_morph.random_leg_count is False
     assert sys_cfg.ant_morph.random_leg_angles is False

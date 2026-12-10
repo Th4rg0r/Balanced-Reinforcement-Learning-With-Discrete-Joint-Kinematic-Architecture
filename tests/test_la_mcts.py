@@ -663,7 +663,7 @@ def test_needle_point_d_critic_warmup_and_config_defaults() -> None:
     assert np.isclose(sys_cfg.la_mcts.root_exploration_fraction, 0.08)
     assert np.isclose(sys_cfg.la_mcts.tau_act_train, 0.32)
     assert np.isclose(sys_cfg.la_mcts.latent_noise_std, 0.02)
-    assert sys_cfg.la_mcts.mode_hold_steps == 4
+    assert sys_cfg.la_mcts.mode_hold_steps == 2
     assert np.isclose(sys_cfg.la_mcts.mode_commitment_prob, 0.20)
     assert sys_cfg.ant_morph.pure_velocity_reward_mode is False
     assert sys_cfg.ant_morph.pure_raw_reward_mode is True
@@ -674,7 +674,7 @@ def test_needle_point_d_critic_warmup_and_config_defaults() -> None:
     assert np.isclose(sys_cfg.la_mcts.lambda_peak_ent, 0.08)
     assert np.isclose(sys_cfg.la_mcts.lambda_peak_sep, 0.15)
     assert sys_cfg.la_mcts.k_act >= 4
-    assert sys_cfg.la_mcts.critic_warmup_steps == 5000
+    assert sys_cfg.la_mcts.critic_warmup_steps == 3000
     assert sys_cfg.la_mcts.marginal_control_mode is True
     assert np.isclose(sys_cfg.la_mcts.control_cond_prob_threshold, 0.10)
     assert sys_cfg.la_mcts.mcts_step_horizon == 6
