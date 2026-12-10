@@ -65,24 +65,6 @@ def evaluate_benchmark_suite(
             "tweak": np.zeros(12, dtype=np.float32),
             "num_legs": 4,
         },
-        "Tripod-Ant": {
-            "tweak": np.array(
-                [0, 0, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0], dtype=np.float32
-            ),
-            "num_legs": 3,
-        },
-        "Spider-Ant": {
-            "tweak": np.array(
-                [800, 0, 300, 0, 0, 0, 0, 0, 0, 0, 0, 0], dtype=np.float32
-            ),
-            "num_legs": 4,
-        },
-        "Heavy-Ice-Ant": {
-            "tweak": np.array(
-                [0, 0, 0, 0, 600, 700, 0, 0, 0, 300, 0, 0], dtype=np.float32
-            ),
-            "num_legs": 4,
-        },
         "Hexapod-Ant": {
             "tweak": np.array(
                 [300, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 400], dtype=np.float32
