@@ -17,8 +17,8 @@ la_mcts:
   max_limb_action_steps: 18
   action_prob_drop_threshold: 0.10
   marginal_control_mode: true
-  control_cond_prob_threshold: 0.10
-  mcts_step_horizon: 6
+  control_cond_prob_threshold: 0.02
+  mcts_step_horizon: 4
   critic_horizon_steps: 40
   log_std_bounds: [-2.0, -0.15]
   use_categorical_critic: true
@@ -41,7 +41,7 @@ la_mcts:
   c_reg: 0.0001
   n_sim: 32
   n_sim_eval: 64
-  k_act: 16
+  k_act: 24
   c_1: 1.35
   c_2: 19652.0
   root_tau_beta: 0.95
@@ -50,7 +50,7 @@ la_mcts:
   root_exploration_fraction: 0.08
   root_exploration_fraction_end: 0.02
   tau_act_train: 0.32
-  tau_act_train_end: 0.12
+  tau_act_train_end: 0.06
   tau_act_eval: 0.05
   adaptive_exploration: true
   min_policy_std_target: 0.17
