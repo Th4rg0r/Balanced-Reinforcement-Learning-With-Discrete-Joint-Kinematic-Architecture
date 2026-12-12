@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections import deque
 import copy
-from typing import Deque, Dict, Optional, Tuple
+import math
+from typing import Any, Deque, Dict, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
@@ -430,3 +431,189 @@ class DDPGBalancer(nn.Module):
             "balancer_q_loss": float(q_loss.detach().item()),
             "balancer_actor_loss": actor_loss_val,
         }
+
+    def load_compatible_state_dict(
+        self,
+        saved_sd: Dict[str, Any],
+        saved_actor_opt_sd: Optional[Dict[str, Any]] = None,
+        saved_critic_opt_sd: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Loads Balancer networks and optional Adam states across matching or changed num_params (e.g. 18 <-> 20)."""
+        if not saved_sd:
+            return
+        p_old = (
+            (int(saved_sd["actor.net.6.bias"].shape[0]) - 1) // 2
+            if "actor.net.6.bias" in saved_sd
+            else self.P
+        )
+        p_new = self.P
+        if p_old == p_new:
+            self.load_state_dict(saved_sd)
+            if saved_actor_opt_sd is not None:
+                self.actor_optimizer.load_state_dict(saved_actor_opt_sd)
+            if saved_critic_opt_sd is not None:
+                self.critic_optimizer.load_state_dict(saved_critic_opt_sd)
+            return
+
+        p_min = min(p_old, p_new)
+
+        # Build structural index maps (old_idx, new_idx)
+        state_pairs = [(i, i) for i in range(5)]  # group1 (3) + group2 (2)
+        state_pairs += [(5 + i, 5 + i) for i in range(p_min)]  # last_tweak
+        state_pairs += [(5 + p_old + i, 5 + p_new + i) for i in range(p_min)]  # rho_fail
+        state_pairs += [(5 + 2 * p_old + i, 5 + 2 * p_new + i) for i in range(p_min)]  # last_limits
+        state_pairs.append((5 + 3 * p_old, 5 + 3 * p_new))  # last_budget
+        state_pairs += [(6 + 3 * p_old + i, 6 + 3 * p_new + i) for i in range(p_min)]  # last_costs
+
+        action_pairs = [(i, i) for i in range(p_min)]  # a_L
+        action_pairs.append((p_old, p_new))  # a_B
+        action_pairs += [(p_old + 1 + i, p_new + 1 + i) for i in range(p_min)]  # a_C
+
+        s_old_dim = 4 * p_old + 6
+        s_new_dim = 4 * p_new + 6
+        sa_pairs = list(state_pairs) + [(s_old_dim + oi, s_new_dim + ni) for oi, ni in action_pairs]
+
+        old_s_idx = [oi for oi, _ in state_pairs]
+        new_s_idx = [ni for _, ni in state_pairs]
+        old_a_idx = [oi for oi, _ in action_pairs]
+        new_a_idx = [ni for _, ni in action_pairs]
+        old_sa_idx = [oi for oi, _ in sa_pairs]
+        new_sa_idx = [ni for _, ni in sa_pairs]
+
+        u_lim = float(np.clip(self.cfg.warmup_limit / max(self.cfg.param_max, 1e-6), 0.01, 0.99))
+        logit_lim = math.log(u_lim / (1.0 - u_lim))
+        u_cost = float(
+            np.clip(
+                (1.0 - self.cfg.cost_min) / max(self.cfg.cost_max - self.cfg.cost_min, 1e-6),
+                0.01,
+                0.99,
+            )
+        )
+        logit_cost = math.log(u_cost / (1.0 - u_cost))
+
+        def _remap_cols(old_2d: torch.Tensor, target_shape: torch.Size, o_idx: list[int], n_idx: list[int]) -> torch.Tensor:
+            out = torch.zeros(target_shape, dtype=old_2d.dtype, device=old_2d.device)
+            out[:, n_idx] = old_2d[:, o_idx]
+            return out
+
+        def _remap_action_rows(old_t: torch.Tensor, target_shape: torch.Size, is_bias_param: bool) -> torch.Tensor:
+            out = torch.zeros(target_shape, dtype=old_t.dtype, device=old_t.device)
+            if is_bias_param and p_new > p_old:
+                out[p_old:p_new] = logit_lim
+                out[p_new + 1 + p_old : 2 * p_new + 1] = logit_cost
+            out[new_a_idx] = old_t[old_a_idx]
+            return out
+
+        actor_in_keys = {"actor.net.0.weight", "actor_target.net.0.weight"}
+        actor_out_w_keys = {"actor.net.6.weight", "actor_target.net.6.weight"}
+        actor_out_b_keys = {"actor.net.6.bias", "actor_target.net.6.bias"}
+        critic_in_keys = {
+            "critic.q1.0.weight",
+            "critic.q2.0.weight",
+            "critic_target.q1.0.weight",
+            "critic_target.q2.0.weight",
+        }
+
+        cur_sd = self.state_dict()
+        remapped_sd: Dict[str, Any] = {}
+        for k, cur_v in cur_sd.items():
+            if k not in saved_sd:
+                remapped_sd[k] = cur_v
+                continue
+            sv = saved_sd[k]
+            if sv.shape == cur_v.shape:
+                remapped_sd[k] = sv
+            elif k in actor_in_keys and sv.dim() == 2:
+                remapped_sd[k] = _remap_cols(sv, cur_v.shape, old_s_idx, new_s_idx)
+            elif k in critic_in_keys and sv.dim() == 2:
+                remapped_sd[k] = _remap_cols(sv, cur_v.shape, old_sa_idx, new_sa_idx)
+            elif k in actor_out_w_keys:
+                remapped_sd[k] = _remap_action_rows(sv, cur_v.shape, is_bias_param=False)
+            elif k in actor_out_b_keys:
+                remapped_sd[k] = _remap_action_rows(sv, cur_v.shape, is_bias_param=True)
+            else:
+                remapped_sd[k] = cur_v
+        self.load_state_dict(remapped_sd)
+
+        def _load_remapped_opt(
+            module: nn.Module,
+            optimizer: optim.Optimizer,
+            raw_opt_sd: Optional[Dict[str, Any]],
+            prefix: str,
+        ) -> None:
+            if raw_opt_sd is None:
+                return
+            opt_sd = copy.deepcopy(raw_opt_sd)
+            named_params = list(module.named_parameters())
+            saved_keys = [
+                k for g in opt_sd.get("param_groups", []) for k in g.get("params", [])
+            ]
+            if len(named_params) != len(saved_keys) or "state" not in opt_sd:
+                return
+            for (sub_name, param), key in zip(named_params, saved_keys):
+                if key not in opt_sd["state"]:
+                    continue
+                full_name = f"{prefix}.{sub_name}"
+                st = opt_sd["state"][key]
+                ok = True
+                for buf_name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                    if buf_name in st and torch.is_tensor(st[buf_name]):
+                        buf = st[buf_name]
+                        if buf.shape != param.shape:
+                            if full_name in actor_in_keys and buf.dim() == 2:
+                                st[buf_name] = _remap_cols(buf, param.shape, old_s_idx, new_s_idx)
+                            elif full_name in critic_in_keys and buf.dim() == 2:
+                                st[buf_name] = _remap_cols(buf, param.shape, old_sa_idx, new_sa_idx)
+                            elif full_name in actor_out_w_keys or full_name in actor_out_b_keys:
+                                st[buf_name] = _remap_action_rows(buf, param.shape, is_bias_param=False)
+                            else:
+                                ok = False
+                                break
+                if not ok:
+                    opt_sd["state"].pop(key, None)
+            optimizer.load_state_dict(opt_sd)
+
+        _load_remapped_opt(self.actor, self.actor_optimizer, saved_actor_opt_sd, "actor")
+        _load_remapped_opt(self.critic, self.critic_optimizer, saved_critic_opt_sd, "critic")
+
+    def load_compatible_meta(self, bm: Dict[str, Any]) -> None:
+        """Restores balancer_meta arrays safely across matching or changed num_params (e.g. 18 <-> 20)."""
+        if not bm:
+            return
+
+        def _resize_vec(arr: Any, pad_val: float) -> np.ndarray:
+            v = np.asarray(arr, dtype=np.float32).flatten()
+            if v.shape[0] < self.P:
+                v = np.pad(v, (0, self.P - v.shape[0]), mode="constant", constant_values=float(pad_val))
+            return v[: self.P].astype(np.float32)
+
+        if "last_limits" in bm:
+            self.last_limits = _resize_vec(bm["last_limits"], self.cfg.warmup_limit)
+        if "last_budget" in bm:
+            self.last_budget = float(bm["last_budget"])
+        if "last_costs" in bm:
+            self.last_costs = _resize_vec(bm["last_costs"], 1.0)
+        if "last_tweak" in bm:
+            self.last_tweak = _resize_vec(bm["last_tweak"], 0.0)
+        self.last_raw_action = self._encode_raw_action(
+            self.last_limits, self.last_budget, self.last_costs
+        )
+        if "recent_returns" in bm:
+            self.replay_buffer.recent_returns.extend(bm["recent_returns"])
+        if "recent_failures" in bm:
+            self.replay_buffer.recent_failures.extend(bm["recent_failures"])
+        if "recent_tweaks" in bm:
+            self.replay_buffer.recent_tweaks.extend(
+                [_resize_vec(t, 0.0) for t in bm["recent_tweaks"]]
+            )
+        n_align = min(
+            len(self.replay_buffer.recent_tweaks),
+            len(self.replay_buffer.recent_failures),
+        )
+        if len(self.replay_buffer.recent_tweaks) != len(self.replay_buffer.recent_failures):
+            aligned_tweaks = list(self.replay_buffer.recent_tweaks)[-n_align:]
+            aligned_failures = list(self.replay_buffer.recent_failures)[-n_align:]
+            self.replay_buffer.recent_tweaks.clear()
+            self.replay_buffer.recent_failures.clear()
+            self.replay_buffer.recent_tweaks.extend(aligned_tweaks)
+            self.replay_buffer.recent_failures.extend(aligned_failures)

@@ -378,6 +378,10 @@ Exploration in LA-MCTS is dynamically annealed using the environment's **rolling
 - **Defaults**: `action_smoothness_end_step: 500000`, `benchmark_vel_ref: 0.20`, `vel_std_threshold: 0.20`, `upside_down_time_limit: 0.0`, `upside_down_penalty: 0.0`
 - **Purpose**: Kept for backward compatibility; upside-down penalties/terminations are disabled (`0.0`) so only native `Ant-v5` `healthy_z_range` terminates episodes, and curriculum progression is driven directly by the rolling 20 raw return (`torque_return_ref` and `exploration_return_ref`).
 
+#### `variable_leg_positions`, `leg_pos_max_shift_x_deg`, `leg_pos_max_shift_y_deg`
+- **Type**: `bool` / `float` / `float` | **Defaults**: `variable_leg_positions: false`, `leg_pos_max_shift_x_deg: 2.0`, `leg_pos_max_shift_y_deg: 2.0`
+- **Purpose**: Training-only BRL leg-position variation additional to perception distortion. When `variable_leg_positions: true`, the Balancer and Tweaker automatically expand to `20` parameters (`w[18]` for vertical **x** up/down elevation, `w[19]` for horizontal **y** left/right azimuth) while the Actor remains `18D` (observing exact shifted 3D leg geometry through `limb_kinematics`). At `1000` balancer points, the unlocked per-leg shift window is exact `[-max_deg, +max_deg]` in each direction, sampled independently per leg on each training episode (`0.0°` during `eval_mode=True`). Checkpoints trained with `variable_leg_positions: false` (`18` BRL params) can be resumed directly with either `false` or `true`.
+
 ---
 
 ## 4. Run Execution & Infrastructure (`run`)

@@ -273,6 +273,9 @@ def create_rendering_env(env_type: str, cfg: SystemConfig) -> gym.Env:
             pure_vel_min_threshold=getattr(ant_cfg, "pure_vel_min_threshold", 0.0),
             pure_vel_start_return_ref=getattr(ant_cfg, "pure_vel_start_return_ref", 1000.0),
             pure_vel_end_return_ref=getattr(ant_cfg, "pure_vel_end_return_ref", 3000.0),
+            variable_leg_positions=getattr(ant_cfg, "variable_leg_positions", False),
+            leg_pos_max_shift_x_deg=getattr(ant_cfg, "leg_pos_max_shift_x_deg", 2.0),
+            leg_pos_max_shift_y_deg=getattr(ant_cfg, "leg_pos_max_shift_y_deg", 2.0),
         )
 
     if env_type == "humanoid":

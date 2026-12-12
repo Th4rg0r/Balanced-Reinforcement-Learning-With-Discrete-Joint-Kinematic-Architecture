@@ -72,6 +72,9 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         random_leg_angles: bool = False,
         leg_sector_margin: float = 0.08,
         random_spawn_yaw: bool = False,
+        variable_leg_positions: bool = False,
+        leg_pos_max_shift_x_deg: float = 2.0,
+        leg_pos_max_shift_y_deg: float = 2.0,
     ) -> None:
         self.env_id = env_id
         if env is None:
@@ -132,6 +135,10 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         self.random_leg_angles = bool(random_leg_angles)
         self.leg_sector_margin = float(np.clip(leg_sector_margin, 0.0, 0.45))
         self.random_spawn_yaw = bool(random_spawn_yaw)
+        self.variable_leg_positions = bool(variable_leg_positions)
+        self.leg_pos_max_shift_x_deg = max(0.0, float(leg_pos_max_shift_x_deg))
+        self.leg_pos_max_shift_y_deg = max(0.0, float(leg_pos_max_shift_y_deg))
+        self.tweak_dim = 20 if self.variable_leg_positions else 18
         self._recent_step_vels: Deque[float] = deque(maxlen=self.stationary_vel_window)
         self._recent_ep_returns: Deque[float] = deque(maxlen=20)
         self._recent_ep_velocities: Deque[float] = self._recent_ep_returns
@@ -149,16 +156,23 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
             max_latency_steps=4,
         )
 
-        self.current_tweak = np.zeros(18, dtype=np.float64)
-        self.last_xml_tweak = np.full(18, -999.0, dtype=np.float64)
+        self.current_tweak = np.zeros(self.tweak_dim, dtype=np.float64)
+        self.last_xml_tweak = np.full(self.tweak_dim, -999.0, dtype=np.float64)
         self.current_num_legs = self.default_num_legs
         self.last_xml_num_legs = -1
         self.current_leg_angles: Optional[Tuple[float, ...]] = None
         self.last_xml_leg_angles: Optional[Tuple[float, ...]] = None
+        self.current_leg_pos_shifts: Optional[Tuple[Tuple[float, float], ...]] = None
+        self.last_xml_leg_pos_shifts: Optional[Tuple[Tuple[float, float], ...]] = None
         self.current_spawn_yaw: float = 0.0
 
         # Compile initial model so hfield and nominal constants are captured
-        self._rebuild_xml_model(self.current_tweak, self.current_num_legs, leg_angles=None)
+        self._rebuild_xml_model(
+            self.current_tweak,
+            self.current_num_legs,
+            leg_angles=None,
+            leg_pos_shifts_deg=None,
+        )
 
         # Store nominal baseline quantities for current compiled model
         self._capture_nominal_physics()
@@ -218,9 +232,13 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         tweak: np.ndarray,
         num_legs: int,
         leg_angles: Optional[Sequence[float]] = None,
+        leg_pos_shifts_deg: Optional[Sequence[Tuple[float, float]]] = None,
     ) -> None:
         xml_str = self.xml_gen.generate_xml(
-            tweak_vector=tweak, num_legs=num_legs, leg_angles=leg_angles
+            tweak_vector=tweak,
+            num_legs=num_legs,
+            leg_angles=leg_angles,
+            leg_pos_shifts_deg=leg_pos_shifts_deg,
         )
         new_model = mujoco.MjModel.from_xml_string(xml_str)
         new_data = mujoco.MjData(new_model)
@@ -277,6 +295,11 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         self.last_xml_num_legs = num_legs
         self.last_xml_leg_angles = (
             tuple(float(a) for a in leg_angles) if leg_angles is not None else None
+        )
+        self.last_xml_leg_pos_shifts = (
+            tuple((float(p[0]), float(p[1])) for p in leg_pos_shifts_deg)
+            if leg_pos_shifts_deg is not None
+            else None
         )
         self._capture_nominal_physics()
 
@@ -836,6 +859,28 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
             leg_angles = None
         return req_legs, leg_angles
 
+    def _sample_leg_pos_shifts(
+        self, opts: Dict[str, Any], num_legs: int
+    ) -> Optional[Tuple[Tuple[float, float], ...]]:
+        """Resolves or samples per-leg (shift_x_deg [up/down], shift_y_deg [left/right]) for the episode."""
+        raw_shifts = opts.get("leg_pos_shifts_deg")
+        if raw_shifts is not None:
+            return tuple((float(p[0]), float(p[1])) for p in raw_shifts)
+        if self._eval_mode or not self.variable_leg_positions:
+            return None
+        w_x = float(self.current_tweak[18]) if self.current_tweak.shape[0] > 18 else 0.0
+        w_y = float(self.current_tweak[19]) if self.current_tweak.shape[0] > 19 else 0.0
+        max_dx = self.leg_pos_max_shift_x_deg * (float(np.clip(w_x, 0.0, 1000.0)) / 1000.0)
+        max_dy = self.leg_pos_max_shift_y_deg * (float(np.clip(w_y, 0.0, 1000.0)) / 1000.0)
+        if max_dx <= 1e-7 and max_dy <= 1e-7:
+            return None
+        shifts = []
+        for _ in range(int(num_legs)):
+            sx = float(self._rng.uniform(-max_dx, max_dx)) if max_dx > 1e-7 else 0.0
+            sy = float(self._rng.uniform(-max_dy, max_dy)) if max_dy > 1e-7 else 0.0
+            shifts.append((sx, sy))
+        return tuple(shifts)
+
     def _apply_spawn_yaw(self, yaw_rad: float) -> None:
         """Rotates the torso quaternion around the vertical Z-axis by yaw_rad in [0, 2*pi)."""
         self.current_spawn_yaw = float(yaw_rad) % (2.0 * math.pi)
@@ -875,13 +920,14 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
             self.set_total_env_steps(int(opts["total_env_steps"]))
         if "tweak_vector" in opts and opts["tweak_vector"] is not None:
             w_in = np.asarray(opts["tweak_vector"], dtype=np.float64).flatten()
-            if w_in.shape[0] < 18:
-                w_in = np.pad(w_in, (0, 18 - w_in.shape[0]))
-            self.current_tweak = np.clip(w_in[:18], 0.0, 1000.0)
+            if w_in.shape[0] < self.tweak_dim:
+                w_in = np.pad(w_in, (0, self.tweak_dim - w_in.shape[0]))
+            self.current_tweak = np.clip(w_in[: self.tweak_dim], 0.0, 1000.0)
 
         self.current_num_legs, self.current_leg_angles = self._sample_training_morphology(opts)
+        self.current_leg_pos_shifts = self._sample_leg_pos_shifts(opts, self.current_num_legs)
 
-        # Reset perception distortion filter with true leg scales and tweak vector
+        # Reset perception distortion filter with true leg scales and 18D tweak vector (Actor stays 18D)
         true_scales = np.array(
             self.xml_gen.compute_leg_scales(
                 self.current_tweak[0], self.current_tweak[1], self.current_tweak[2]
@@ -889,12 +935,12 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
             dtype=np.float32,
         )
         self.perception_filter.reset_episode(
-            tweak_vector=self.current_tweak,
+            tweak_vector=self.current_tweak[:18],
             true_leg_scales=true_scales,
             seed=seed,
         )
 
-        # Rebuild MJCF XML if morphological geometry parameters (w_1..w_4), num_legs, or leg_angles changed
+        # Rebuild MJCF XML if morphological geometry parameters (w_1..w_4), num_legs, leg_angles, or leg_pos_shifts changed
         morph_delta = float(
             np.max(np.abs(self.current_tweak[:4] - self.last_xml_tweak[:4]))
         )
@@ -902,11 +948,13 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
             morph_delta > self.xml_rebuild_threshold
             or self.current_num_legs != self.last_xml_num_legs
             or self.current_leg_angles != self.last_xml_leg_angles
+            or self.current_leg_pos_shifts != self.last_xml_leg_pos_shifts
         ):
             self._rebuild_xml_model(
                 self.current_tweak,
                 self.current_num_legs,
                 leg_angles=self.current_leg_angles,
+                leg_pos_shifts_deg=self.current_leg_pos_shifts,
             )
 
         self._apply_runtime_physics(self.current_tweak)
@@ -956,6 +1004,7 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
         info["perceived_limb_kinematics"] = perc_kinematics
         info["num_legs"] = self.current_num_legs
         info["leg_angles"] = self.current_leg_angles
+        info["leg_pos_shifts_deg"] = self.current_leg_pos_shifts
         info["spawn_yaw"] = float(self.current_spawn_yaw)
         info["joint_ranges_rad"] = self.get_joint_ranges_rad()
         return obs_distorted, info
@@ -1233,6 +1282,7 @@ class MorphologicalAntBRLWrapper(gym.Wrapper):
             "perception_metrics": perc_metrics,
             "num_legs": int(self.current_num_legs),
             "leg_angles": self.current_leg_angles,
+            "leg_pos_shifts_deg": self.current_leg_pos_shifts,
             "spawn_yaw": float(self.current_spawn_yaw),
             "action_smoothness_coef": float(cur_smooth_coef),
             "action_ema_alpha": float(eff_ema_alpha),

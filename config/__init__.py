@@ -174,6 +174,9 @@ class AntMorphConfig:
     random_leg_angles: bool = False
     leg_sector_margin: float = 0.08
     random_spawn_yaw: bool = True
+    variable_leg_positions: bool = False
+    leg_pos_max_shift_x_deg: float = 2.0
+    leg_pos_max_shift_y_deg: float = 2.0
 
     @property
     def pure_raw_reward(self) -> bool:
@@ -325,3 +328,17 @@ def save_config(
         header += "\n"
     out_path.write_text(header + body, encoding="utf-8")
     return out_path
+
+
+def resolve_ant_brl_config(cfg: SystemConfig) -> SystemConfig:
+    """Resolves BRL Tweaker/Balancer num_params for Ant variable_leg_positions while keeping Actor context_dim=18."""
+    from dataclasses import replace
+
+    p_cur = int(cfg.brl.num_params)
+    if bool(getattr(cfg.ant_morph, "variable_leg_positions", False)):
+        if p_cur == 18:
+            return replace(cfg, brl=replace(cfg.brl, num_params=20))
+        return cfg
+    if p_cur == 20:
+        return replace(cfg, brl=replace(cfg.brl, num_params=18))
+    return cfg

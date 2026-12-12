@@ -401,6 +401,8 @@ class BRLTrainingOrchestrator:
         else:
             mean_phys_tweak = float(np.mean(w_proj))
             mean_perc_tweak = 0.0
+        leg_shift_x_tweak = float(w_proj[18]) if len(w_proj) >= 19 else 0.0
+        leg_shift_y_tweak = float(w_proj[19]) if len(w_proj) >= 20 else 0.0
 
         summary: Dict[str, Any] = {
             "episode": episode_idx,
@@ -427,6 +429,8 @@ class BRLTrainingOrchestrator:
             "mean_tweak": float(np.mean(w_proj)),
             "mean_physics_tweak": mean_phys_tweak,
             "mean_perception_tweak": mean_perc_tweak,
+            "leg_shift_x_tweak": leg_shift_x_tweak,
+            "leg_shift_y_tweak": leg_shift_y_tweak,
             "perception_correctness": p_corr,
             "leg_length_exactness": leg_exact,
             "obs_exactness": obs_exact,
@@ -528,6 +532,8 @@ class BRLTrainingOrchestrator:
                 "mean_tweak": float(np.mean(w_proj)),
                 "mean_physics_tweak": mean_phys_tweak,
                 "mean_perception_tweak": mean_perc_tweak,
+                "leg_shift_x_tweak": leg_shift_x_tweak,
+                "leg_shift_y_tweak": leg_shift_y_tweak,
                 "perception_correctness": p_corr,
                 "leg_length_exactness": leg_exact,
                 "obs_exactness": obs_exact,

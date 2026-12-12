@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
@@ -319,3 +320,87 @@ class StochasticTweakerActorCritic(nn.Module):
         mean_rew = float(rewards.mean().item())
         self.memory.clear()
         return {"tweaker_loss": total_loss_val, "tweaker_reward": mean_rew}
+
+    def load_compatible_state_dict(
+        self,
+        saved_sd: Dict[str, Any],
+        saved_opt_sd: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Loads Tweaker weights and optional Adam state across matching or changed num_params (e.g. 18 <-> 20)."""
+        if not saved_sd:
+            return
+        p_old = (
+            int(saved_sd["alpha_head.bias"].shape[0])
+            if "alpha_head.bias" in saved_sd
+            else self.num_params
+        )
+        p_new = self.num_params
+        if p_old == p_new:
+            self.load_state_dict(saved_sd)
+            if saved_opt_sd is not None:
+                self.optimizer.load_state_dict(saved_opt_sd)
+            return
+
+        p_min = min(p_old, p_new)
+
+        def _remap_state_cols(old_2d: torch.Tensor, target_shape: torch.Size) -> torch.Tensor:
+            out = torch.zeros(target_shape, dtype=old_2d.dtype, device=old_2d.device)
+            # State layout: [norm_l (P), norm_b (1), norm_c (P), sens (P), metrics (4)]
+            out[:, 0:p_min] = old_2d[:, 0:p_min]
+            out[:, p_new] = old_2d[:, p_old]
+            out[:, p_new + 1 : p_new + 1 + p_min] = old_2d[:, p_old + 1 : p_old + 1 + p_min]
+            out[:, 2 * p_new + 1 : 2 * p_new + 1 + p_min] = old_2d[:, 2 * p_old + 1 : 2 * p_old + 1 + p_min]
+            out[:, 3 * p_new + 1 : 3 * p_new + 5] = old_2d[:, 3 * p_old + 1 : 3 * p_old + 5]
+            return out
+
+        def _remap_head_rows(old_t: torch.Tensor, target_shape: torch.Size) -> torch.Tensor:
+            out = torch.zeros(target_shape, dtype=old_t.dtype, device=old_t.device)
+            out[:p_min] = old_t[:p_min]
+            return out
+
+        state_col_keys = {"actor_backbone.0.weight", "critic_net.0.weight"}
+        head_row_keys = {"alpha_head.weight", "alpha_head.bias", "beta_head.weight", "beta_head.bias"}
+
+        cur_sd = self.state_dict()
+        remapped_sd: Dict[str, Any] = {}
+        for k, cur_v in cur_sd.items():
+            if k not in saved_sd:
+                remapped_sd[k] = cur_v
+                continue
+            sv = saved_sd[k]
+            if sv.shape == cur_v.shape:
+                remapped_sd[k] = sv
+            elif k in state_col_keys and sv.dim() == 2:
+                remapped_sd[k] = _remap_state_cols(sv, cur_v.shape)
+            elif k in head_row_keys:
+                remapped_sd[k] = _remap_head_rows(sv, cur_v.shape)
+            else:
+                remapped_sd[k] = cur_v
+        self.load_state_dict(remapped_sd)
+
+        if saved_opt_sd is not None:
+            opt_sd = copy.deepcopy(saved_opt_sd)
+            named_params = list(self.named_parameters())
+            saved_keys = [
+                k for g in opt_sd.get("param_groups", []) for k in g.get("params", [])
+            ]
+            if len(named_params) == len(saved_keys) and "state" in opt_sd:
+                for (name, param), key in zip(named_params, saved_keys):
+                    if key not in opt_sd["state"]:
+                        continue
+                    st = opt_sd["state"][key]
+                    ok = True
+                    for buf_name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                        if buf_name in st and torch.is_tensor(st[buf_name]):
+                            buf = st[buf_name]
+                            if buf.shape != param.shape:
+                                if name in state_col_keys and buf.dim() == 2:
+                                    st[buf_name] = _remap_state_cols(buf, param.shape)
+                                elif name in head_row_keys:
+                                    st[buf_name] = _remap_head_rows(buf, param.shape)
+                                else:
+                                    ok = False
+                                    break
+                    if not ok:
+                        opt_sd["state"].pop(key, None)
+                self.optimizer.load_state_dict(opt_sd)

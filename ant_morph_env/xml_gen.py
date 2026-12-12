@@ -33,6 +33,7 @@ class ProceduralAntXMLGenerator:
         tweak_vector: np.ndarray | None = None,
         num_legs: int = 4,
         leg_angles: Optional[Sequence[float]] = None,
+        leg_pos_shifts_deg: Optional[Sequence[Tuple[float, float]]] = None,
     ) -> str:
         """Generates a complete MuJoCo MJCF XML string for a 3-, 4-, 5-, or 6-legged Ant."""
         if tweak_vector is None:
@@ -102,7 +103,7 @@ class ProceduralAntXMLGenerator:
         actuators_xml = []
 
         u0 = self.base_leg_unit
-        for leg_id, dx, dy, ax, ay, a_range, scale, is_left in active_specs:
+        for spec_idx, (leg_id, dx, dy, ax, ay, a_range, scale, is_left) in enumerate(active_specs):
             # Clamp combined scale to >= 0.22 so capsule lengths remain well-conditioned
             eff_scale = max(0.22, float(scale))
             p1x = u0 * dx * eff_scale
@@ -110,11 +111,48 @@ class ProceduralAntXMLGenerator:
             p2x = 2.0 * p1x
             p2y = 2.0 * p1y
 
+            # Optional per-leg 3D mounting shift: (shift_x_deg [up/down], shift_y_deg [left/right])
+            sx_deg = 0.0
+            sy_deg = 0.0
+            if leg_pos_shifts_deg is not None and spec_idx < len(leg_pos_shifts_deg):
+                pair = leg_pos_shifts_deg[spec_idx]
+                if pair is not None and len(pair) >= 2:
+                    sx_deg = float(pair[0])
+                    sy_deg = float(pair[1])
+
+            if abs(sx_deg) <= 1e-9 and abs(sy_deg) <= 1e-9:
+                leg_body_open = f'<body name="leg_{leg_id}" pos="0 0 0">'
+            else:
+                theta0 = math.atan2(float(dy), float(dx))
+                dx_rad = math.radians(sx_deg)  # +up (+Z), -down (-Z)
+                dy_rad = math.radians(sy_deg)  # +left (CCW around +Z), -right (CW around +Z)
+                cx = math.cos(0.5 * dx_rad)
+                sx = math.sin(0.5 * dx_rad)
+                cy = math.cos(0.5 * dy_rad)
+                sy = math.sin(0.5 * dy_rad)
+                # Hamilton product q = q_z(dy_rad) * q_elev(theta0, dx_rad)
+                w1, x1, y1, z1 = cy, 0.0, 0.0, sy
+                w2, x2, y2, z2 = cx, sx * math.sin(theta0), -sx * math.cos(theta0), 0.0
+                qw = w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2
+                qx = w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2
+                qy = w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2
+                qz = w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2
+                q_norm = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+                if q_norm > 1e-12:
+                    qw /= q_norm
+                    qx /= q_norm
+                    qy /= q_norm
+                    qz /= q_norm
+                leg_body_open = (
+                    f'<body name="leg_{leg_id}" pos="0 0 0" '
+                    f'quat="{qw:.6f} {qx:.6f} {qy:.6f} {qz:.6f}">'
+                )
+
             # Asymmetric default foot friction matching Ant-v4 (1.9 left vs 0.9 right)
             foot_friction = "1.9 0.1 0.1" if is_left else "0.9 0.1 0.1"
 
             body_str = f"""
-      <body name="leg_{leg_id}" pos="0 0 0">
+      {leg_body_open}
         <geom name="aux_{leg_id}_geom" type="capsule" size="0.08" fromto="0.0 0.0 0.0 {p1x:.4f} {p1y:.4f} 0.0" friction="{foot_friction}"/>
         <body name="aux_{leg_id}" pos="{p1x:.4f} {p1y:.4f} 0">
           <joint name="hip_{leg_id}" type="hinge" pos="0.0 0.0 0.0" axis="0 0 1" range="-30 30" armature="1" damping="1"/>

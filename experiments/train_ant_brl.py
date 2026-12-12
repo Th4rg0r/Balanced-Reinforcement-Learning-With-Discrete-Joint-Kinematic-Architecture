@@ -23,7 +23,7 @@ from ant_morph_env.wrapper import MorphologicalAntBRLWrapper
 from brl_core.balancer import DDPGBalancer
 from brl_core.orchestrator import BRLTrainingOrchestrator
 from brl_core.tweaker import StochasticTweakerActorCritic
-from config import SystemConfig, config_from_dict, config_to_dict, load_config
+from config import SystemConfig, config_from_dict, config_to_dict, load_config, resolve_ant_brl_config
 from la_mcts.agent import LatentActionMCTSAgent
 
 
@@ -316,7 +316,7 @@ def load_training_checkpoint(
     payload: Dict[str, Any] = torch.load(
         ckpt_path, map_location=torch.device(device), weights_only=False
     )
-    cfg = config_from_dict(payload.get("config", {}))
+    cfg = resolve_ant_brl_config(config_from_dict(payload.get("config", {})))
     la_cfg = replace(
         cfg.la_mcts,
         max_action_dim=cfg.ant_morph.max_action_capacity,
@@ -342,19 +342,18 @@ def load_training_checkpoint(
         exp_ref = max(1e-6, float(getattr(cfg.ant_morph, "exploration_return_ref", 3000.0)))
         agent.set_exploration_progress(float(np.clip(cur_ret / exp_ref, 0.0, 1.0)))
     if "tweaker_state_dict" in payload:
-        tweaker.load_state_dict(payload["tweaker_state_dict"])
-    if "tweaker_optimizer_state_dict" in payload:
-        tweaker.optimizer.load_state_dict(payload["tweaker_optimizer_state_dict"])
+        tweaker.load_compatible_state_dict(
+            payload["tweaker_state_dict"],
+            payload.get("tweaker_optimizer_state_dict"),
+        )
     if "balancer_state_dict" in payload:
-        balancer.load_state_dict(payload["balancer_state_dict"])
-    if "balancer_actor_optimizer_state_dict" in payload:
-        balancer.actor_optimizer.load_state_dict(
-            payload["balancer_actor_optimizer_state_dict"]
+        balancer.load_compatible_state_dict(
+            payload["balancer_state_dict"],
+            payload.get("balancer_actor_optimizer_state_dict"),
+            payload.get("balancer_critic_optimizer_state_dict"),
         )
-    if "balancer_critic_optimizer_state_dict" in payload:
-        balancer.critic_optimizer.load_state_dict(
-            payload["balancer_critic_optimizer_state_dict"]
-        )
+    if "balancer_meta" in payload:
+        balancer.load_compatible_meta(payload["balancer_meta"])
     return agent, tweaker, balancer, cfg, payload
 
 
@@ -426,6 +425,7 @@ def run_single_seed(
         print("=" * 80, flush=True)
 
     # Use max_action_capacity = 12 so the agent seamlessly handles 3-, 4-, and 6-legged creatures
+    cfg = resolve_ant_brl_config(cfg)
     la_cfg = replace(
         cfg.la_mcts,
         max_action_dim=cfg.ant_morph.max_action_capacity,
@@ -494,6 +494,9 @@ def run_single_seed(
         random_leg_angles=getattr(sys_cfg.ant_morph, "random_leg_angles", True),
         leg_sector_margin=getattr(sys_cfg.ant_morph, "leg_sector_margin", 0.08),
         random_spawn_yaw=getattr(sys_cfg.ant_morph, "random_spawn_yaw", True),
+        variable_leg_positions=getattr(sys_cfg.ant_morph, "variable_leg_positions", False),
+        leg_pos_max_shift_x_deg=getattr(sys_cfg.ant_morph, "leg_pos_max_shift_x_deg", 2.0),
+        leg_pos_max_shift_y_deg=getattr(sys_cfg.ant_morph, "leg_pos_max_shift_y_deg", 2.0),
     )
 
     agent = LatentActionMCTSAgent(config=sys_cfg.la_mcts, device=device)
@@ -570,15 +573,16 @@ def run_single_seed(
                 total_env_steps,
             )
             if "tweaker_state_dict" in payload:
-                tweaker.load_state_dict(payload["tweaker_state_dict"])
-            if "tweaker_optimizer_state_dict" in payload:
-                tweaker.optimizer.load_state_dict(payload["tweaker_optimizer_state_dict"])
+                tweaker.load_compatible_state_dict(
+                    payload["tweaker_state_dict"],
+                    payload.get("tweaker_optimizer_state_dict"),
+                )
             if "balancer_state_dict" in payload:
-                balancer.load_state_dict(payload["balancer_state_dict"])
-            if "balancer_actor_optimizer_state_dict" in payload:
-                balancer.actor_optimizer.load_state_dict(payload["balancer_actor_optimizer_state_dict"])
-            if "balancer_critic_optimizer_state_dict" in payload:
-                balancer.critic_optimizer.load_state_dict(payload["balancer_critic_optimizer_state_dict"])
+                balancer.load_compatible_state_dict(
+                    payload["balancer_state_dict"],
+                    payload.get("balancer_actor_optimizer_state_dict"),
+                    payload.get("balancer_critic_optimizer_state_dict"),
+                )
 
             if "win_evaluator" in payload:
                 we_d = payload["win_evaluator"]
@@ -619,32 +623,7 @@ def run_single_seed(
                         env.current_return = max(0.0, mean_r)
 
             if "balancer_meta" in payload:
-                bm = payload["balancer_meta"]
-                if "last_limits" in bm:
-                    balancer.last_limits = np.array(bm["last_limits"], dtype=np.float32)
-                if "last_budget" in bm:
-                    balancer.last_budget = float(bm["last_budget"])
-                if "last_costs" in bm:
-                    balancer.last_costs = np.array(bm["last_costs"], dtype=np.float32)
-                if "last_tweak" in bm:
-                    balancer.last_tweak = np.array(bm["last_tweak"], dtype=np.float32)
-                if "recent_returns" in bm:
-                    balancer.replay_buffer.recent_returns.extend(bm["recent_returns"])
-                if "recent_failures" in bm:
-                    balancer.replay_buffer.recent_failures.extend(bm["recent_failures"])
-                if "recent_tweaks" in bm:
-                    balancer.replay_buffer.recent_tweaks.extend(
-                        [np.array(t, dtype=np.float32) for t in bm["recent_tweaks"]]
-                    )
-                # Align recent_tweaks and recent_failures lengths if restoring from older checkpoints
-                n_align = min(len(balancer.replay_buffer.recent_tweaks), len(balancer.replay_buffer.recent_failures))
-                if len(balancer.replay_buffer.recent_tweaks) != len(balancer.replay_buffer.recent_failures):
-                    aligned_tweaks = list(balancer.replay_buffer.recent_tweaks)[-n_align:]
-                    aligned_failures = list(balancer.replay_buffer.recent_failures)[-n_align:]
-                    balancer.replay_buffer.recent_tweaks.clear()
-                    balancer.replay_buffer.recent_failures.clear()
-                    balancer.replay_buffer.recent_tweaks.extend(aligned_tweaks)
-                    balancer.replay_buffer.recent_failures.extend(aligned_failures)
+                balancer.load_compatible_meta(payload["balancer_meta"])
 
     start_ep = completed_episodes + 1
     if start_ep > episodes:
@@ -1175,6 +1154,7 @@ def run_arena_training(
     if use_cuda:
         torch.cuda.reset_peak_memory_stats()
 
+    cfg = resolve_ant_brl_config(cfg)
     la_cfg = replace(
         cfg.la_mcts,
         max_action_dim=cfg.ant_morph.max_action_capacity,
@@ -1249,6 +1229,9 @@ def run_arena_training(
             random_leg_angles=getattr(sys_cfg.ant_morph, "random_leg_angles", True),
             leg_sector_margin=getattr(sys_cfg.ant_morph, "leg_sector_margin", 0.08),
             random_spawn_yaw=getattr(sys_cfg.ant_morph, "random_spawn_yaw", True),
+            variable_leg_positions=getattr(sys_cfg.ant_morph, "variable_leg_positions", False),
+            leg_pos_max_shift_x_deg=getattr(sys_cfg.ant_morph, "leg_pos_max_shift_x_deg", 2.0),
+            leg_pos_max_shift_y_deg=getattr(sys_cfg.ant_morph, "leg_pos_max_shift_y_deg", 2.0),
         )
         agent = LatentActionMCTSAgent(config=sys_cfg.la_mcts, device=device)
         tweaker = StochasticTweakerActorCritic(config=sys_cfg.brl, device=device)
@@ -1336,15 +1319,18 @@ def run_arena_training(
                     st["total_env_steps"],
                 )
                 if "tweaker_state_dict" in payload:
-                    tweaker.load_state_dict(payload["tweaker_state_dict"])
-                if "tweaker_optimizer_state_dict" in payload:
-                    tweaker.optimizer.load_state_dict(payload["tweaker_optimizer_state_dict"])
+                    tweaker.load_compatible_state_dict(
+                        payload["tweaker_state_dict"],
+                        payload.get("tweaker_optimizer_state_dict"),
+                    )
                 if "balancer_state_dict" in payload:
-                    balancer.load_state_dict(payload["balancer_state_dict"])
-                if "balancer_actor_optimizer_state_dict" in payload:
-                    balancer.actor_optimizer.load_state_dict(payload["balancer_actor_optimizer_state_dict"])
-                if "balancer_critic_optimizer_state_dict" in payload:
-                    balancer.critic_optimizer.load_state_dict(payload["balancer_critic_optimizer_state_dict"])
+                    balancer.load_compatible_state_dict(
+                        payload["balancer_state_dict"],
+                        payload.get("balancer_actor_optimizer_state_dict"),
+                        payload.get("balancer_critic_optimizer_state_dict"),
+                    )
+                if "balancer_meta" in payload:
+                    balancer.load_compatible_meta(payload["balancer_meta"])
                 if "win_evaluator" in payload:
                     we_d = payload["win_evaluator"]
                     orchestrator.win_evaluator.ema_win_rate = float(

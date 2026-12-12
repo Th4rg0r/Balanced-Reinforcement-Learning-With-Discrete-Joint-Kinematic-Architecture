@@ -1137,5 +1137,99 @@ def test_non_mirrored_limb_local_left_hip_and_down_ankle_commands() -> None:
         wrapper.close()
 
 
+def test_variable_leg_positions_shift_and_actor_18d_compatibility() -> None:
+    """Verifies BRL variable leg position shifts (x: up/down, y: left/right), exact 1000-pt scaling,
+    additive perception distortion composition, and that Actor perceived_tweak_vector stays 18D.
+    """
+    import math
+    import mujoco
+    from ant_morph_env.xml_gen import ProceduralAntXMLGenerator
+
+    # 1. Disabled by default: identical XML, 18D tweak & perceived_tweak_vector, no shifts
+    gen = ProceduralAntXMLGenerator()
+    xml_nom = gen.generate_xml(num_legs=4)
+    xml_zero_shifts = gen.generate_xml(num_legs=4, leg_pos_shifts_deg=[(0.0, 0.0)] * 4)
+    assert xml_nom == xml_zero_shifts
+
+    env_off = MorphologicalAntBRLWrapper(variable_leg_positions=False)
+    try:
+        _, info_off = env_off.reset(seed=7, options={"tweak_vector": np.full(20, 1000.0, dtype=np.float32)})
+        assert info_off["tweak_vector"].shape == (18,)
+        assert info_off["perceived_tweak_vector"].shape == (18,)
+        assert info_off["leg_pos_shifts_deg"] is None
+    finally:
+        env_off.close()
+
+    # 2. Enabled: exact 3D elevation (x) & azimuth (y) shifts + perception composition + 18D Actor context
+    env_on = MorphologicalAntBRLWrapper(
+        variable_leg_positions=True,
+        leg_pos_max_shift_x_deg=2.0,
+        leg_pos_max_shift_y_deg=2.0,
+    )
+    try:
+        explicit_shifts = [(2.0, -2.0), (-2.0, 2.0), (1.5, 0.0), (0.0, -1.5)]
+        tweak_20 = np.zeros(20, dtype=np.float32)
+        tweak_20[12] = 400.0  # Perception distortion active on top of physical leg shifts
+        tweak_20[13] = 400.0
+        tweak_20[18] = 1000.0
+        tweak_20[19] = 1000.0
+
+        obs, info = env_on.reset(
+            seed=11,
+            options={"tweak_vector": tweak_20, "leg_pos_shifts_deg": explicit_shifts},
+        )
+        assert obs.shape == (27,)
+        assert info["tweak_vector"].shape == (20,)
+        assert info["perceived_tweak_vector"].shape == (18,)
+        assert info["leg_pos_shifts_deg"] == tuple(explicit_shifts)
+        assert not np.allclose(info["limb_kinematics"], info["true_limb_kinematics"], atol=1e-4)
+
+        # Verify exact 3D elevation & azimuth of each leg's hip anchor (aux_i) in torso frame
+        model = env_on.mj_model
+        data = env_on.mj_data
+        torso_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "torso")
+        torso_pos = data.xpos[torso_id]
+        torso_mat = data.xmat[torso_id].reshape(3, 3)
+        nom_azimuths_deg = [45.0, 135.0, -135.0, -45.0]
+
+        for idx, (exp_x_deg, exp_y_deg) in enumerate(explicit_shifts):
+            a_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, f"aux_{idx + 1}")
+            rel = torso_mat.T @ (data.xpos[a_id] - torso_pos)
+            elev_deg = math.degrees(math.atan2(float(rel[2]), math.hypot(float(rel[0]), float(rel[1]))))
+            azim_deg = math.degrees(math.atan2(float(rel[1]), float(rel[0])))
+            diff_azim = ((azim_deg - nom_azimuths_deg[idx] + 180.0) % 360.0) - 180.0
+            assert elev_deg == pytest.approx(exp_x_deg, abs=1e-3), f"Leg {idx+1} elev mismatch"
+            assert diff_azim == pytest.approx(exp_y_deg, abs=1e-3), f"Leg {idx+1} azim mismatch"
+
+        # Verify true_limb_kinematics anchor_up reflects exact vertical tilt sign
+        true_kin = info["true_limb_kinematics"]
+        assert true_kin[0, 2] > 0.005  # +2.0 deg up -> +anchor_up
+        assert true_kin[1, 2] < -0.005  # -2.0 deg down -> -anchor_up
+        assert abs(true_kin[3, 2]) < 1e-4  # 0.0 deg -> 0 anchor_up
+
+        # 3. Random sampling at w[18]=1000, w[19]=1000 bounded strictly within [-2.0, +2.0] deg
+        tweak_max = np.zeros(20, dtype=np.float32)
+        tweak_max[18] = 1000.0
+        tweak_max[19] = 1000.0
+        _, info_rand = env_on.reset(seed=99, options={"tweak_vector": tweak_max})
+        shifts_rand = info_rand["leg_pos_shifts_deg"]
+        assert shifts_rand is not None and len(shifts_rand) == 4
+        for sx, sy in shifts_rand:
+            assert -2.0 <= sx <= 2.0
+            assert -2.0 <= sy <= 2.0
+        assert len({round(sx, 6) for sx, _ in shifts_rand}) > 1
+
+        # 4. Zero points (w[18]=0, w[19]=0) and eval_mode=True produce None (0 deg shift)
+        _, info_zero = env_on.reset(seed=100, options={"tweak_vector": np.zeros(20, dtype=np.float32)})
+        assert info_zero["leg_pos_shifts_deg"] is None
+
+        _, info_eval = env_on.reset(
+            seed=101, options={"tweak_vector": tweak_max, "eval_mode": True}
+        )
+        assert info_eval["leg_pos_shifts_deg"] is None
+    finally:
+        env_on.close()
+
+
 
 

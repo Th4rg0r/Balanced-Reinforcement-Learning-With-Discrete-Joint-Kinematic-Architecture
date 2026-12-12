@@ -149,6 +149,9 @@ ant_morph:
   random_leg_angles: false           # training-only: divide 360 deg into N sectors and sample one random angle per sector
   leg_sector_margin: 0.08            # fractional sector boundary margin (0.08 = 8% margin on each sector edge)
   random_spawn_yaw: false             # training-only: land on the surface at a random yaw angle in [0, 360) degrees
+  variable_leg_positions: false       # training-only: allow Balancer/Tweaker to vary per-leg mount positions (BRL w_19, w_20; Actor stays 18D)
+  leg_pos_max_shift_x_deg: 2.0        # max vertical (up/down) leg shift in degrees at 1000 balancer points
+  leg_pos_max_shift_y_deg: 2.0        # max horizontal (left/right) leg shift in degrees at 1000 balancer points
 
 dog_morph:
   env_id: UnitreeGo1-v0
