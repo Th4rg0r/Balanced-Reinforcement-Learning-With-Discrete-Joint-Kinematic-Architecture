@@ -7,7 +7,7 @@
 
 > [!NOTE]
 > **Project Scope & Status:**  
-> This README gives an accessible overview of the **architectural ideas and design decisions** introduced in this project—*what* was built, *why* each decision was made, and *why* the combination is promising. Active multi-seed training and ablation runs are ongoing.
+> This README gives an accessible overview of the **architectural ideas and design decisions** introduced in this project—*what* was built, *why* each decision was made, and *why* the combination is promising. Active multi-seed training and ablation runs are ongoing. For insight into the ongoing run, please visit https://web.resilient-coder.dev/ant-experiment/
 
 ---
 
