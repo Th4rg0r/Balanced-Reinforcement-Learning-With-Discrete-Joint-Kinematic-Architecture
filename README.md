@@ -37,8 +37,7 @@ flowchart LR
     World -->|"Win/Loss & Failure Causes"| Judge
 ```
 
-* **The Decision:** Split curriculum generation into two roles alongside the **Agent**: a **Tweaker** (adversary proposing physical, leg-mount, and sensor disturbances) and a **Balancer** ("cybernetic judge" regulating the Tweaker via a **Differentiable Bounded Knapsack** budget layer).
-* **Why It Is Promising:** Instead of doubling compute with a second solver, the Balancer acts as a market regulator—raising the price of disturbances that correlate with failure and tuning the total budget to keep the Agent near a **50% Win/Loss learning sweet spot**, gated by a survival warmup and paired with a **Perception Distortion Filter** (bias, drift, noise, latency).
+Rather than pitting a learner against an unconstrained adversary—or doubling compute with a second solver—curriculum generation is split into two roles alongside the **Agent**: a **Tweaker** proposing physical, leg-mount, and sensor disturbances, and a **Balancer** ("cybernetic judge") regulating it through a **Differentiable Bounded Knapsack** budget layer. Acting like a market regulator, the Balancer raises the price of disturbances that correlate with failure and tunes the total budget to hold the Agent near a **50% Win/Loss learning sweet spot**, gated by a survival warmup and paired with a **Perception Distortion Filter** (bias, drift, noise, latency).
 
 ---
 
@@ -52,29 +51,25 @@ flowchart LR
     Net2 --> Cmd["Coordinated Whole-Body Commands (Target Angles, Efforts, Stop)"]
 ```
 
-* **The Decision:** Decouple whole-body state representation (**Network 1**) from per-limb motor control (**Network 2**, `MorphologicalLimbHead`), feeding every active leg as a token described by its **live physical kinematics** rather than a fixed joint index.
-* **Why It Is Promising:** Because both networks reason over physical leg tokens—3D attachment & segment orientation, foot-tip clearance, joint velocity, ground contact, and world-frame kinematic Jacobians (how each joint moves the foot tip)—a single policy trained on a 4-legged robot transfers zero-shot to 3-legged Tripods and 6-legged Hexapods without multi-body pretraining.
+Whole-body state understanding (**Network 1**) is decoupled from per-limb motor control (**Network 2**, `MorphologicalLimbHead`), with every active leg represented as a token of its **live physical kinematics** rather than a fixed joint index. Because both networks reason over physical leg properties—3D attachment and segment orientation, foot-tip clearance, joint velocity, ground contact, and world-frame kinematic Jacobians (how each joint moves the foot tip)—a single policy trained on a 4-legged robot transfers zero-shot to 3-legged Tripods and 6-legged Hexapods without multi-body pretraining.
 
 ---
 
 ### 3. Goal-Directed Servo Control & Confidence-Based Re-Planning
 
-* **The Decision:** Network 2 commands **target joint angles**, **positive effort limits (`torque`)**, and an optional **free-coast `stop`**, executed by a smooth proportional-damped servo and checked on every step using Network 2's own action probability.
-* **Why It Is Promising:** Target-angle servoing eliminates 50 ms raw-torque chatter and prevents stance legs from collapsing under gravity. On each step, if Network 2 still assigns high probability to the ongoing movement, the leg **continues smoothly without triggering MCTS**; the instant posture changes enough that confidence drops (or the target is reached), MCTS replans immediately.
+Instead of outputting raw per-frame torques, Network 2 commands **target joint angles**, **positive effort limits (`torque`)**, and an optional **free-coast `stop`**, executed by a smooth proportional-damped servo that eliminates 50 ms torque chatter and prevents stance legs from collapsing under gravity. On every step, Network 2 evaluates its own action probability for the ongoing movement: while confidence remains high, the leg **continues smoothly without triggering MCTS**, and the instant posture changes enough that confidence drops (or the target is reached), MCTS replans immediately.
 
 ---
 
 ### 4. Whole-Body Multi-Modal Latent Lookahead
 
-* **The Decision:** Build on **MuZero / Sampled MuZero**, **EfficientZero** (SimSiam latent consistency), and **DreamerV3 / TD-MPC2** (symlog categorical critics), paired with **multi-step latent transitions** (each MCTS layer looks ahead multiple environment steps—e.g., 5 steps—rather than a single step) and a **whole-body multi-peak mixture policy** in Network 2: a shared mixture over all joints/ankles simultaneously (e.g., 6 whole-body peaks), so each sample draws a **coordinated combination of all ankles together** rather than sampling legs independently.
-* **Why It Is Promising:** Multi-step jumps per MCTS layer let shallow trees plan across meaningful gait phases instead of single 50 ms frames. Meanwhile, unimodal Gaussians average distinct gaits into the middle and independent per-leg sampling breaks inter-leg phase coordination—jointly sampling whole-body ankle combinations lets lookahead evaluate genuinely distinct, coordinated gaits under changing terrain, payloads, or leg counts.
+The planner builds on **MuZero / Sampled MuZero**, **EfficientZero** (SimSiam latent consistency), and **DreamerV3 / TD-MPC2** (symlog categorical critics), extended with **multi-step latent transitions**—each MCTS layer looks ahead multiple environment steps (e.g., 5 steps) at once so shallow trees plan across meaningful gait phases rather than single 50 ms frames. To avoid unimodal averaging and preserve inter-leg phase coordination, Network 2 outputs a **whole-body multi-peak mixture policy** (e.g., 6 shared peaks) over all joints/ankles simultaneously, so every sample draws a **coordinated combination of all ankles together** and lets MCTS evaluate genuinely distinct whole-body gaits under changing terrain, payloads, or leg counts.
 
 ---
 
 ### 5. Master → Disciple Arena Co-Training (`arena_mode`)
 
-* **The Decision:** Pair multiple seeds (e.g., 6 seeds) in a rotating round-robin **Master (Active Actor) → Disciple** tournament where roles swap every match.
-* **Why It Is Promising:** Only the **Master** pays the MCTS simulation cost to act in the environment, while the **Disciple** learns off-policy from the exact same transitions at zero extra rollout cost—cross-pollinating gait discoveries across all seeds.
+Multiple seeds (e.g., 6 seeds) train together in a rotating round-robin **Master (Active Actor) → Disciple** tournament where roles swap every match. Only the **Master** pays the MCTS simulation cost to act in the environment, while the **Disciple** learns off-policy from the exact same transitions at zero extra rollout cost—cross-pollinating gait discoveries across the entire population.
 
 ---
 
