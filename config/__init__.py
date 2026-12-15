@@ -23,76 +23,76 @@ class LAMCTSConfig:
     joint_ready_mode: bool = True
     joint_ready_require_all_ankles: bool = True
     num_angle_peaks: int = 2
-    num_torque_peaks: int = 4
-    num_peaks: int = 4
+    num_torque_peaks: int = 6
+    num_peaks: int = 6
     angle_tolerance_deg: float = 5.0
     servo_kp_deg: float = 15.0
     servo_kd: float = 0.02
-    max_limb_action_steps: int = 0
+    max_limb_action_steps: int = 18
     action_prob_drop_threshold: float = 0.10
     marginal_control_mode: bool = True
-    control_cond_prob_threshold: float = 0.10
-    mcts_step_horizon: int = 6
+    control_cond_prob_threshold: float = 0.02
+    mcts_step_horizon: int = 4
     critic_horizon_steps: int = 40
-    log_std_bounds: Tuple[float, float] = (-1.5, 0.25)
+    log_std_bounds: Tuple[float, float] = (-2.0, -0.15)
     use_categorical_critic: bool = True
-    support_min: int = -150
-    support_max: int = 150
-    num_bins: int = 301
+    support_min: int = -30
+    support_max: int = 60
+    num_bins: int = 181
     gamma: float = 0.99
     td_steps: int = 5
     target_tau: float = 0.01
     l_dyn: int = 3
     proj_dim: int = 512
     pred_dim: int = 256
-    unroll_steps: int = 5
+    unroll_steps: int = 3
     lambda_rep: float = 2.0
     beta_mse: float = 1.0
-    lambda_v: float = 0.5
+    lambda_v: float = 1.0
     lambda_r: float = 1.0
     lambda_p: float = 1.0
     lambda_ent: float = 0.015
     c_reg: float = 1e-4
     n_sim: int = 32
     n_sim_eval: int = 64
-    k_act: int = 8
-    c_1: float = 1.50
+    k_act: int = 24
+    c_1: float = 1.35
     c_2: float = 19652.0
-    root_tau_beta: float = 0.85
-    inner_tau_beta: float = 0.70
-    root_dirichlet_alpha: float = 0.3
-    root_exploration_fraction: float = 0.0
-    root_exploration_fraction_end: float = 0.0
-    tau_act_train: float = 0.25
-    tau_act_train_end: float = 0.10
+    root_tau_beta: float = 0.95
+    inner_tau_beta: float = 0.75
+    root_dirichlet_alpha: float = 0.30
+    root_exploration_fraction: float = 0.08
+    root_exploration_fraction_end: float = 0.02
+    tau_act_train: float = 0.32
+    tau_act_train_end: float = 0.06
     tau_act_eval: float = 0.05
     adaptive_exploration: bool = True
-    min_policy_std_target: float = 0.14
-    min_policy_std_target_end: float = 0.08
-    exploration_boost_max: float = 1.15
-    latent_noise_std: float = 0.01
+    min_policy_std_target: float = 0.17
+    min_policy_std_target_end: float = 0.09
+    exploration_boost_max: float = 1.25
+    latent_noise_std: float = 0.02
     latent_noise_std_end: float = 0.0
-    mode_hold_steps: int = 4
+    mode_hold_steps: int = 2
     mode_commitment_prob: float = 0.20
-    lambda_peak_ent: float = 0.15
-    lambda_peak_ent_end: float = 0.02
-    peak_entropy_floor_ratio: float = 0.70
-    lambda_peak_sep: float = 0.25
-    lambda_peak_sep_end: float = 0.05
-    min_peak_separation: float = 0.40
-    critic_warmup_steps: int = 5000
-    lr: float = 3e-4
+    lambda_peak_ent: float = 0.08
+    lambda_peak_ent_end: float = 0.01
+    peak_entropy_floor_ratio: float = 0.55
+    lambda_peak_sep: float = 0.15
+    lambda_peak_sep_end: float = 0.03
+    min_peak_separation: float = 0.35
+    critic_warmup_steps: int = 3000
+    lr: float = 0.00015
     batch_size: int = 128
     buffer_capacity: int = 50000
     context_dim: int = 18
     history_len: int = 6
-    latent_ema_decay: float = 0.4
+    latent_ema_decay: float = 0.25
     reanalyze_ratio: float = 0.25
     # Agent gradient update every N env steps (0 = auto: max_steps // 2, the original behaviour)
-    train_every_steps: int = 50
+    train_every_steps: int = 40
     # MuZero Reanalyze every N episodes (0 = disabled) and number of states per Reanalyze pass
-    reanalyze_every: int = 4
-    reanalyze_states: int = 4
+    reanalyze_every: int = 2
+    reanalyze_states: int = 8
 
 
 @dataclass
@@ -101,7 +101,7 @@ class BRLConfig:
 
     num_params: int = 18
     param_max: float = 1000.0
-    budget_max: float = 18000.0
+    budget_max: float = 8500.0
     cost_min: float = 0.1
     cost_max: float = 10.0
     target_win_rate: float = 0.50
@@ -109,7 +109,7 @@ class BRLConfig:
     tau_s: float = 500.0
     initial_r_ref: float = 0.0
     benchmark_r_ref: float = 6169.54
-    min_win_velocity: float = 0.05
+    min_win_velocity: float = 0.15
     r_ref_target_mult: float = 1.02
     window_k_w: int = 20
     alpha_eq: float = 10.0
@@ -127,12 +127,12 @@ class BRLConfig:
     beta_ent: float = 0.01
     beta_ent_end: float = 0.002
     warmup_episodes: int = 150
-    warmup_target_velocity: float = 2.5
+    warmup_target_velocity: float = 1.5
     warmup_vel_window: int = 20
     brl_episodes: int = 10000
     total_episodes: int = 10000
-    warmup_limit: float = 50.0
-    warmup_budget: float = 100.0
+    warmup_limit: float = 30.0
+    warmup_budget: float = 90.0
 
 
 @dataclass
@@ -146,35 +146,35 @@ class AntMorphConfig:
     healthy_z_range: Tuple[float, float] = (0.2, 1.0)
     max_action_capacity: int = 12
     default_num_legs: int = 4
-    action_ema_alpha: float = 0.8
-    action_smoothness_coef: float = 0.04
+    action_ema_alpha: float = 1.0
+    action_smoothness_coef: float = 0.0
     action_smoothness_end_step: int = 500000
     action_smoothness_log_shape: float = 10.0  # Deprecated/unused; kept for backward config compatibility
-    forward_reward_weight: float = 2.5
+    forward_reward_weight: float = 3.5
     ctrl_cost_weight: float = 0.5
-    benchmark_vel_ref: float = 6.0
+    benchmark_vel_ref: float = 0.20
     torque_return_ref: float = 1000.0
-    exploration_return_ref: float = 3000.0
+    exploration_return_ref: float = 2500.0
     forward_return_ref: float = 5000.0
-    vel_std_threshold: float = 0.15
+    vel_std_threshold: float = 0.0
     vel_shift_factor: float = 3000.0
-    upside_down_time_limit: float = 0.5
-    upside_down_penalty: float = 25.0
-    min_healthy_vel: float = 0.10
-    stationary_penalty_coef: float = 1.50
+    upside_down_time_limit: float = 2.0
+    upside_down_penalty: float = 0.0
+    min_healthy_vel: float = 0.0
+    stationary_penalty_coef: float = 0.0
     stationary_vel_window: int = 20
     pure_velocity_reward_mode: bool = False
     pure_raw_reward_mode: bool = True
     pure_vel_min_threshold: float = 0.0
-    pure_vel_start_return_ref: float = 1000.0
-    pure_vel_end_return_ref: float = 3000.0
+    pure_vel_start_return_ref: float = 3000.0
+    pure_vel_end_return_ref: float = 6000.0
     random_leg_count: bool = False
     train_num_legs_min: int = 3
     train_num_legs_max: int = 5
     random_leg_angles: bool = False
     leg_sector_margin: float = 0.08
-    random_spawn_yaw: bool = True
-    variable_leg_positions: bool = False
+    random_spawn_yaw: bool = False
+    variable_leg_positions: bool = True
     leg_pos_max_shift_x_deg: float = 2.0
     leg_pos_max_shift_y_deg: float = 2.0
 
@@ -215,12 +215,12 @@ class RunConfig:
     A value of 0 means "derive automatically" (see train_ant_brl.main).
     """
 
-    seeds: int = 4
+    seeds: int = 6
     seed_offset: int = 42
     episodes: int = 0  # 0 = brl.total_episodes
     max_steps: int = 0  # 0 = ant_morph.max_episode_steps
     device: str = "cuda"
-    eval_interval: int = 0  # 0 = min(10, episodes)
+    eval_interval: int = 75  # 0 = min(10, episodes)
     checkpoint_interval: int = 500  # 0 = only save best + final checkpoints
     parallel_seeds: int = 3
     gpu_mem_fraction: float = 0.0  # per-process CUDA memory cap (0 = no cap)
