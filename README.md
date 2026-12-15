@@ -15,31 +15,30 @@
 
 ## Why This Project Exists
 
-Modern reinforcement learning (RL) controllers can learn fast gaits on a fixed simulated robot in clean conditions, yet usually break down in two practical situations:
+Modern RL controllers can learn fast gaits on a fixed simulated robot in clean conditions, yet typically break down in two practical situations:
 
-1. **Unstable Adversarial Curriculum Training:** If you pit a learner against an adversarial environment ("2-player self-play"), an unconstrained adversary quickly makes physics impossible—like zero friction or extreme forces—before the robot can even walk. Existing workarounds (such as PAIRED) require training a *second full solver agent* in parallel just to estimate whether a task is still solvable.
-2. **Rigid Body Assumptions:** Most controllers wire their neural network outputs directly to a fixed list of joints. If a 4-legged robot loses a leg in the field (3-legged Tripod) or the controller is moved onto a 6-legged Hexapod, the policy fails unless it was pretrained across dozens or hundreds of different robot bodies beforehand (such as MetaMorph on `Unimal-100`).
+1. **Unstable Adversarial Curricula:** In 2-player self-play, an unconstrained adversary quickly makes physics impossible before the robot can walk. Workarounds like PAIRED require training a *second full solver agent* just to estimate solvability.
+2. **Rigid Body Assumptions:** Wiring network outputs to fixed joint indices causes policies to fail when legs are added, removed, or remounted—unless pretrained across dozens or hundreds of robot bodies (e.g., MetaMorph on `Unimal-100`).
 
-This project explores a set of architectural decisions designed by **Peter Szakony (Resilient Coder PS e.U.)** to solve both problems from **single-morphology training**.
+This project explores a compact set of architectural ideas by **Peter Szakony (Resilient Coder PS e.U.)** to solve both problems from **single-morphology training**, using **100% raw `Ant-v5` benchmark rewards** from episode 1 (no reward shaping).
 
 ---
 
-## Core Architectural Decisions & Why They Were Made
+## Core Architectural Decisions
 
 ### 1. Balanced Reinforcement Learning (BRL): A 3-Player "Market" Instead of a 2-Player Fight
 
 ```mermaid
 flowchart LR
     Judge["The Balancer ('The Judge'): Budget, Caps & Prices"] -->|"Market Rules"| Knapsack["Differentiable Knapsack Budget Layer"]
-    Opponent["The Tweaker ('The Opponent'): 18D Disturbances"] -->|"Raw Challenge"| Knapsack
+    Opponent["The Tweaker ('The Opponent'): Physics, Leg-Mount & Sensor Disturbances"] -->|"Raw Challenge"| Knapsack
     Knapsack -->|"Fair, Solvable World"| World["Environment + Sensor Filter"]
     Solver["The Agent ('The Solver'): Plans & Controls Limbs"] <-->|"Actions & State"| World
     World -->|"Win/Loss & Failure Causes"| Judge
 ```
 
-* **The Decision:** Split environment curriculum generation into **two separate roles** alongside the **Agent**: a **Tweaker** (adversary proposing 18 physical, morphological, and sensor disturbances) and a **Balancer** ("cybernetic judge" regulating the Tweaker through a **Differentiable Bounded Knapsack** budget layer).
-* **Why It Was Made:** A raw adversary wins trivially by maxing out the single perturbation that breaks the robot. Training a second full robot controller just to measure task difficulty doubles compute cost.
-* **Why It Is Promising:** The Balancer acts like a market regulator. It tracks which specific disturbances correlate with robot failure and **raises the price** of exploiting weak spots while adjusting the total disturbance budget to keep the Agent near a **50% Win/Loss learning sweet spot** (Zone of Proximal Development). Combined with a **dual-condition survival warmup** (waiting until the robot reliably survives full episodes before ramping difficulty) and a **Perception Distortion Filter** (modeling encoder bias, IMU drift, noise, quantization, and latency), the curriculum stays challenging without collapsing training.
+* **The Decision:** Split curriculum generation into two roles alongside the **Agent**: a **Tweaker** (adversary proposing physical, leg-mount, and sensor disturbances) and a **Balancer** ("cybernetic judge" regulating the Tweaker via a **Differentiable Bounded Knapsack** budget layer).
+* **Why It Is Promising:** Instead of doubling compute with a second solver, the Balancer acts as a market regulator—raising the price of disturbances that correlate with failure and tuning the total budget to keep the Agent near a **50% Win/Loss learning sweet spot**, gated by a survival warmup and paired with a **Perception Distortion Filter** (bias, drift, noise, latency).
 
 ---
 
@@ -49,54 +48,33 @@ flowchart LR
 flowchart LR
     State["Torso State + All Active Limb Tokens"] --> Net1["Network 1: Limb-Aware Backbone (Global State & Value)"]
     Net1 --> Net2["Network 2: Shared Limb Transformer (MorphologicalLimbHead)"]
-    Kin["Per-Limb 27D Live Kinematics (Geometry, Clearance, Velocity, Contact, Jacobians)"] --> Net2
-    Net2 --> Cmd["Movement Commands (Target Angle, Effort, Free-Coast Stop)"]
+    Kin["Per-Limb Live Kinematics (Geometry, Clearance, Velocity, Contact, Jacobians)"] --> Net2
+    Net2 --> Cmd["Coordinated Whole-Body Commands (Target Angles, Efforts, Stop)"]
 ```
 
-* **The Decision:** Separate whole-body state understanding (**Network 1**) from per-limb motor control (**Network 2**, `MorphologicalLimbHead`), and describe every leg using a **27D live physical kinematics vector** (expanded into a 43D harmonic embedding) rather than a fixed joint index.
-* **Why It Was Made:**
-  * If a shared limb network only sees joint numbers, it cannot generalize when a leg is amputated, added, or mounted at a new angle.
-  * **Consistent, Non-Mirrored Limb-Local Actuation:** Looking outward from hip to foot along *any* leg, commands are never mirrored between left and right sides: `+hip` always turns the joint **left** (counter-clockwise from above) and `+ankle` always bends the joint **downward**. Because commands are consistent in each leg's own frame rather than bilaterally mirrored, turning a *left-side* leg to its own left pushes backward in world space (driving the spider forward in stance) while turning a *right-side* leg to its own left swings forward—and rotating the spider changes which legs face the movement goal.
-  * Truncating observations to 4 legs also makes standard backbones blind to legs 5 and 6 on hexapods.
-* **Why It Is Promising:** Every leg—whether on a 3-legged Tripod, 4-legged Spider/Ant, or 6-legged Hexapod—is fed as a token into **both** Network 1 and Network 2 with all the physical context needed to find a coordinated gait:
-  * **3D Attachment & True Segment Pointing:** Where the leg connects to the torso and where both the upper limb and ankle point in torso and world space (independent of XML bind pose), plus actual segment lengths.
-  * **Universal Foot-Tip Clearance:** Vertical distance from a virtual horizontal plane at the lowest foot tip to each foot tip, normalized by a fixed standard ankle length so the lowest supporting foot is always `0`.
-  * **Live Motion & Ground Contact:** Joint angular velocities and active ground contact so the network distinguishes weight-bearing stance legs from swinging airborne legs.
-  * **World-Frame Action-Effect Directions (Kinematic Jacobians):** How `+hip` and `+ankle` rotations move the foot tip in world forward/right/up coordinates—giving the shared limb network immediate physical symmetry across left/right, front/back, and rotated postures without training on 100 robot bodies.
+* **The Decision:** Decouple whole-body state representation (**Network 1**) from per-limb motor control (**Network 2**, `MorphologicalLimbHead`), feeding every active leg as a token described by its **live physical kinematics** rather than a fixed joint index.
+* **Why It Is Promising:** Because both networks reason over physical leg tokens—3D attachment & segment orientation, foot-tip clearance, joint velocity, ground contact, and world-frame kinematic Jacobians (how each joint moves the foot tip)—a single policy trained on a 4-legged robot transfers zero-shot to 3-legged Tripods and 6-legged Hexapods without multi-body pretraining.
 
 ---
 
-### 3. Goal-Directed Movements, Smooth Stance Holding & Confidence-Based Re-Planning
+### 3. Goal-Directed Servo Control & Confidence-Based Re-Planning
 
-* **The Decision:** Have Network 2 command **structured joint movements**—a bijective **target angle** across each joint's physical `[min, max]` range, a **positive effort limit (`torque`)**, and an optional **free-coast `stop`**—driven by a smooth proportional-damped servo and re-evaluated dynamically on every step via Network 2's own action probability.
-* **Why It Was Made:**
-  1. **Avoiding 50 ms Torque Chatter:** Choosing raw uncorrelated torques every frame causes violent jitter on normal ground friction.
-  2. **Preventing Limp Stance Collapse:** Simulated robot hinges often have zero passive spring stiffness; cutting motor torque to `0` the instant a supporting ankle reaches its target angle causes the leg to go limp under gravity. Smooth proportional holding resists sag on stance legs while `stop` still allows intentional zero-torque coasting.
-  3. **Replacing Blind Timers with Dynamic Re-Planning:** A fixed multi-step action timer reacts too slowly if the robot slips, whereas running full Monte Carlo Tree Search (MCTS) on every single frame wastes compute while a leg swing is still progressing cleanly.
-* **Why It Is Promising:** On **every step**, the updated limb kinematics pass through Network 2 to check the probability that Network 2 would still choose the ongoing target angle and torque. If both remain within a configurable confidence margin (default `10%` drop threshold), the leg **continues smoothly toward its target angle without running an MCTS rollout**. The moment posture changes enough that either angle or torque probability drops—or the target angle is reached—MCTS fires immediately to plan a new movement. Crucially, Network 2 is trained directly on the MCTS-evaluated `(target angle, torque, stop)` commands rather than collapsed motor signals.
+* **The Decision:** Network 2 commands **target joint angles**, **positive effort limits (`torque`)**, and an optional **free-coast `stop`**, executed by a smooth proportional-damped servo and checked on every step using Network 2's own action probability.
+* **Why It Is Promising:** Target-angle servoing eliminates 50 ms raw-torque chatter and prevents stance legs from collapsing under gravity. On each step, if Network 2 still assigns high probability to the ongoing movement, the leg **continues smoothly without triggering MCTS**; the instant posture changes enough that confidence drops (or the target is reached), MCTS replans immediately.
 
 ---
 
-### 4. Multi-Modal Latent Lookahead (Adapting Sampled MuZero to Legged Gaits)
+### 4. Whole-Body Multi-Modal Latent Lookahead
 
-* **Literature Positioning:** The planning engine in `la_mcts/` builds directly on established model-based RL foundations—**MuZero**, **Sampled MuZero**, **EfficientZero** (SimSiam latent consistency without pixel/state reconstruction), and **DreamerV3 / TD-MPC2** (symlog categorical value critics)—and is distinct from the black-box optimizer *LA-MCTS* (Wang et al., 2020).
-* **The Decision & Why It Was Made:** Standard continuous planners propose actions from a single unimodal Gaussian, which averages distinct gait options into the middle. We pair Sampled PUCT lookahead and FiLM-conditioned `[0, 1]` latent dynamics with a **multi-peak compositional mixture policy** (2 target-angle modes and 4 effort modes per limb, ranked per limb so candidate `0` always represents each leg's best coordinated mode) and policy-informed MCTS priors. This lets lookahead search test genuinely distinct whole-body gait options when friction, payload, or leg count changes.
+* **The Decision:** Build on **MuZero / Sampled MuZero**, **EfficientZero** (SimSiam latent consistency), and **DreamerV3 / TD-MPC2** (symlog categorical critics), paired with a **whole-body multi-peak mixture policy** in Network 2: a shared mixture over all joints/ankles simultaneously (e.g., 6 whole-body peaks), so each sample draws a **coordinated combination of all ankles together** rather than sampling legs independently.
+* **Why It Is Promising:** Unimodal Gaussians average distinct gaits into the middle, and independent per-leg sampling breaks inter-leg phase coordination. Jointly sampling whole-body ankle combinations lets MCTS lookahead evaluate genuinely distinct, coordinated gaits under changing terrain, payloads, or leg counts.
 
 ---
 
 ### 5. Master → Disciple Arena Co-Training (`arena_mode`)
 
-* **The Decision:** Organize multi-seed training (e.g., 6 seeds) into a round-robin **Master (Active Actor) → Disciple** tournament where paired seeds swap roles every match.
-* **Why It Was Made:** MCTS simulation is the main compute cost per environment step, and isolated seeds cannot benefit when another seed discovers a better gait.
-* **Why It Is Promising:** In each match, only the **Master** pays the MCTS search cost to act in the environment. The **Disciple** observes the exact same transitions and joint commands 1-on-1 at zero extra MCTS rollout cost, updating off-policy and cross-pollinating gait discoveries across all directed seed pairs—nearly doubling learning updates per simulated physics step.
-
----
-
-### 6. Progressive Velocity-to-Benchmark Reward Shaping
-
-* **The Decision:** Train initially on clean signed forward velocity, then smoothly blend into the full standard `Ant-v5` benchmark reward (which includes quadratic torque penalties and survival bonuses) as episode returns climb, while keeping evaluation 100% unmodified `Ant-v5`.
-* **Why It Was Made:** Heavy early torque penalties combined with per-step survival bonuses create a *"survival paradox"*: standing still or falling early can score higher than energetic early walking attempts, stalling both the policy and the Win/Loss curriculum judge.
-* **Why It Is Promising:** Gives the spider an unmistakable reason to move forward from the very first episode, then naturally tightens energy efficiency once forward locomotion is established.
+* **The Decision:** Pair multiple seeds (e.g., 6 seeds) in a rotating round-robin **Master (Active Actor) → Disciple** tournament where roles swap every match.
+* **Why It Is Promising:** Only the **Master** pays the MCTS simulation cost to act in the environment, while the **Disciple** learns off-policy from the exact same transitions at zero extra rollout cost—cross-pollinating gait discoveries across all seeds.
 
 ---
 
@@ -104,30 +82,30 @@ flowchart LR
 
 | Challenge | Conventional / Prior Approach | Bottleneck in Practice | Idea Used in This Project |
 | :--- | :--- | :--- | :--- |
-| **Adversarial Curriculum** | **RARL** (2-player minimax) / **PAIRED** (regret via 2nd solver) | RARL adversaries easily overpower the learner; PAIRED trains a second full solver agent. | **3-Agent BRL + Differentiable Knapsack:** A lightweight Judge prices weak-spot exploits and caps total difficulty budget around a 50% win rate. |
-| **Changing Leg Count / Body Shape** | **MetaMorph / NerveNet** (multi-robot graph/token pretraining) | Requires simultaneous pretraining across dozens to ~100 robot topologies. | **27D Geometry + Action-Effect Limb Queries:** Trains on **one** 4-legged robot and transfers zero-shot to 3-leg Tripod & 6-leg Hexapod bodies. |
-| **Action Execution & Planning** | Every-step raw torque jitter **or** fixed multi-step timers | Raw torques chatter and waste energy; fixed timers react late; zeroing torque collapses stance legs. | **Target-Angle Servo + Probability-Drop MCTS Skipping:** Smooth gravity-holding servo that skips MCTS while Network 2 stays confident and replans instantly on surprises. |
-| **Population Training** | Independent parallel random seeds | Every seed pays full MCTS cost in isolation. | **Master → Disciple Arena:** 1-on-1 transition sharing in rotating pairs cross-pollinates gaits without extra MCTS rollouts. |
+| **Adversarial Curriculum** | **RARL** (2-player minimax) / **PAIRED** (2nd solver) | Adversaries overpower the learner, or require training a second full solver. | **3-Agent BRL + Differentiable Knapsack:** A lightweight Judge prices weak-spot exploits and caps difficulty around a 50% win rate. |
+| **Changing Leg Count / Body Shape** | **MetaMorph / NerveNet** (multi-robot pretraining) | Requires pretraining across dozens to ~100 robot topologies. | **Geometry + Jacobian Limb Tokens:** Trains on **one** 4-legged robot and transfers zero-shot to 3-leg Tripod & 6-leg Hexapod bodies. |
+| **Action Execution & Planning** | Raw per-step torques **or** fixed multi-step timers | Raw torques chatter; fixed timers react late; independent per-leg sampling breaks coordination. | **Whole-Body Multi-Peak Servo + Confidence-Gated MCTS:** Jointly samples coordinated ankle combinations and skips MCTS while Network 2 stays confident. |
+| **Population Training** | Independent parallel random seeds | Every seed pays full MCTS cost in isolation. | **Master → Disciple Arena:** Rotating 1-on-1 transition sharing cross-pollinates gaits with zero extra MCTS rollouts. |
 
 ---
 
 ## Repository Map & Quickstart
 
 ```text
-├── ant_morph_env/        # Procedural 3–6 leg MuJoCo generator & 18D BRL Ant/Spider wrapper (27D limb kinematics)
+├── ant_morph_env/        # Procedural 3–6 leg MuJoCo generator & BRL Ant/Spider wrapper
 ├── dog_morph_env/        # Unitree Go1 quadruped BRL wrapper
 ├── humanoid_morph_env/   # Humanoid-v5 BRL wrapper
-├── brl_core/             # Balanced RL: Balancer ("Judge"), Tweaker ("Opponent"), Knapsack layer, Perception filter, Arena orchestrator
-├── la_mcts/              # Limb-aware Backbone (Network 1), MorphologicalLimbHead (Network 2), FiLM Dynamics & Sampled MCTS
+├── brl_core/             # Balanced RL: Balancer, Tweaker, Knapsack layer, Perception filter, Arena orchestrator
+├── la_mcts/              # Limb-aware Backbone (Network 1), MorphologicalLimbHead (Network 2), Latent Dynamics & Sampled MCTS
 ├── config/               # Dataclass defaults and config/default_config.yaml
-└── experiments/          # Multi-seed Arena training, benchmark suite, progress plots & video/live viewer tools
+└── experiments/          # Multi-seed Arena training, benchmark suite, progress plots & live viewer tools
 ```
 
 ```powershell
 # Activate virtual environment
 .\.venv\Scripts\Activate.ps1
 
-# Start multi-seed Arena BRL training with periodic zero-shot evaluation (Standard, Tripod, Spider, Heavy-Ice, Hexapod)
+# Start multi-seed Arena BRL training with periodic zero-shot evaluation (Standard-Ant & Hexapod-Ant)
 .\.venv\Scripts\python.exe experiments/train_ant_brl.py
 
 # Run automated verification suite
@@ -140,10 +118,10 @@ flowchart LR
 
 * **Author & Principal Architect:** **Peter Szakony** — **Resilient Coder PS e.U.** (Austria) | `peter.szakony@hotmail.com`
 * **Original Architectural Contributions (IP):**
-  * **Balanced Reinforcement Learning (BRL):** Cybernetic 3-agent (`Agent`–`Tweaker`–`Balancer`) curriculum regulation with failure-correlation pricing, dual-condition survival warmup, and Differentiable Bounded Knapsack budget projection.
-  * **Universal Geometry- & Jacobian-Driven Limb Control (`MorphologicalLimbHead`):** Decoupled Network-1 / Network-2 architecture using live 27D per-limb geometry, normalized foot-tip clearance, ground contact, and world-frame joint action-effect Jacobians for single-to-multi-topology zero-shot transfer.
-  * **Dynamic Probability-Drop Movement Re-Planning & Smooth Stance Servoing:** Goal-directed `(angle, torque, stop)` limb actuation with proportional gravity holding and per-step Network-2 confidence gating to skip redundant MCTS rollouts.
-  * **Master → Disciple Arena Co-Evolution:** Rotating 1-factorization round-robin pairing for zero-MCTS-overhead off-policy experience sharing across seeds.
+  * **Balanced Reinforcement Learning (BRL):** Cybernetic 3-agent (`Agent`–`Tweaker`–`Balancer`) curriculum regulation with failure-correlation pricing, survival warmup, and Differentiable Bounded Knapsack budget projection.
+  * **Universal Geometry- & Jacobian-Driven Limb Control (`MorphologicalLimbHead`):** Decoupled Network-1 / Network-2 architecture using live per-limb kinematics and world-frame action-effect Jacobians for single-to-multi-topology zero-shot transfer.
+  * **Whole-Body Multi-Peak Servo Control & Confidence-Gated Re-Planning:** Joint whole-body ankle sampling over `(angle, torque, stop)` commands with proportional gravity holding and per-step Network-2 confidence gating.
+  * **Master → Disciple Arena Co-Evolution:** Rotating round-robin pairing for zero-MCTS-overhead off-policy experience sharing across seeds.
 * **Foundational Algorithms Credited:** Continuous latent tree search builds upon **MuZero** (Schrittwieser et al., 2020), **Sampled MuZero** (Hubert et al., 2021), **EfficientZero** (Ye et al., 2021), and **DreamerV3 / TD-MPC2** (Hafner et al., 2023; Hansen et al., 2024).
 
 ```bibtex
