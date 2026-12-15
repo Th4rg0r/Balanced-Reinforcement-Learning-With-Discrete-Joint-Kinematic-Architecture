@@ -676,8 +676,8 @@ def test_needle_point_d_critic_warmup_and_config_defaults() -> None:
     assert sys_cfg.la_mcts.k_act >= 4
     assert sys_cfg.la_mcts.critic_warmup_steps == 3000
     assert sys_cfg.la_mcts.marginal_control_mode is True
-    assert np.isclose(sys_cfg.la_mcts.control_cond_prob_threshold, 0.10)
-    assert sys_cfg.la_mcts.mcts_step_horizon == 6
+    assert np.isclose(sys_cfg.la_mcts.control_cond_prob_threshold, 0.02)
+    assert sys_cfg.la_mcts.mcts_step_horizon == 4
     assert sys_cfg.la_mcts.critic_horizon_steps == 40
     assert sys_cfg.brl.warmup_episodes == 150
     assert np.isclose(sys_cfg.brl.warmup_target_velocity, 1.5)
@@ -703,6 +703,7 @@ def test_deterministic_eval_searches_noise_free_mode_centers() -> None:
         n_sim=8,
         n_sim_eval=8,
         k_act=8,
+        num_torque_peaks=4,
         num_peaks=4,
     )
     agent = LatentActionMCTSAgent(cfg, device=torch.device("cpu"))

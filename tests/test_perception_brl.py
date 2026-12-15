@@ -601,9 +601,9 @@ def test_orchestrator_warmup_velocity_rolling_window_gate() -> None:
 
     default_cfg = SystemConfig()
     yaml_cfg = load_config("config/default_config.yaml")
-    assert abs(default_cfg.brl.warmup_target_velocity - 2.5) < 1e-9
+    assert abs(default_cfg.brl.warmup_target_velocity - 1.5) < 1e-9
     assert default_cfg.brl.warmup_vel_window == 20
-    assert abs(yaml_cfg.brl.warmup_target_velocity - 2.5) < 1e-9
+    assert abs(yaml_cfg.brl.warmup_target_velocity - 1.5) < 1e-9
     assert yaml_cfg.brl.warmup_vel_window == 20
 
     class _VelSeqEnv:
