@@ -66,8 +66,8 @@ flowchart LR
 
 ### 4. Whole-Body Multi-Modal Latent Lookahead
 
-* **The Decision:** Build on **MuZero / Sampled MuZero**, **EfficientZero** (SimSiam latent consistency), and **DreamerV3 / TD-MPC2** (symlog categorical critics), paired with a **whole-body multi-peak mixture policy** in Network 2: a shared mixture over all joints/ankles simultaneously (e.g., 6 whole-body peaks), so each sample draws a **coordinated combination of all ankles together** rather than sampling legs independently.
-* **Why It Is Promising:** Unimodal Gaussians average distinct gaits into the middle, and independent per-leg sampling breaks inter-leg phase coordination. Jointly sampling whole-body ankle combinations lets MCTS lookahead evaluate genuinely distinct, coordinated gaits under changing terrain, payloads, or leg counts.
+* **The Decision:** Build on **MuZero / Sampled MuZero**, **EfficientZero** (SimSiam latent consistency), and **DreamerV3 / TD-MPC2** (symlog categorical critics), paired with **multi-step latent transitions** (each MCTS layer looks ahead multiple environment steps—e.g., 5 steps—rather than a single step) and a **whole-body multi-peak mixture policy** in Network 2: a shared mixture over all joints/ankles simultaneously (e.g., 6 whole-body peaks), so each sample draws a **coordinated combination of all ankles together** rather than sampling legs independently.
+* **Why It Is Promising:** Multi-step jumps per MCTS layer let shallow trees plan across meaningful gait phases instead of single 50 ms frames. Meanwhile, unimodal Gaussians average distinct gaits into the middle and independent per-leg sampling breaks inter-leg phase coordination—jointly sampling whole-body ankle combinations lets lookahead evaluate genuinely distinct, coordinated gaits under changing terrain, payloads, or leg counts.
 
 ---
 
