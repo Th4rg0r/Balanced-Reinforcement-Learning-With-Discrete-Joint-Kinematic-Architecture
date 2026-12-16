@@ -128,3 +128,14 @@ Multiple seeds (e.g., 6 seeds) train together in a rotating round-robin **Master
   note={Resilient Coder PS e.U., Austria. Email: peter.szakony@hotmail.com}
 }
 ```
+
+---
+
+## Proof of Concept & Ongoing Results
+
+An active 6-seed Arena run—trained **exclusively on a 4-legged Ant** with **100% unmodified raw `Ant-v5` rewards** (no reward shaping and no multi-body pretraining)—has already validated the core architectural concept at **~1.25M environment steps (Episode 1800)**:
+
+* **Zero-Shot 4-Leg → 6-Leg Transfer:** Without ever seeing a 6-legged body during training, the 6-seed population reached a **`+1544.0`** mean return on the zero-shot **Hexapod-Ant** (with 4 of 6 seeds above `+1500` and a single-seed peak of **`+2166.8`**), lifting the combined 6-seed evaluation mean to **`+1348.5`** with zero early-flip crashes across all 6 seeds.
+* **Single-Morphology Locomotion & Speed:** On the standard 4-legged **Ant-v5**, evaluation has reached a **`+1317.8`** 6-seed mean (single-seed eval peaks up to **`+1698.6`** and **`+1609.0`**), while live training speeds have climbed steadily to **`+0.79 m/s`** across the population with single-episode training returns breaking **`2023.1`**.
+
+**Next Milestone:** Training is actively continuing with the target of bringing the **6-seed mean into the `2000–2500+` range** on both Standard Ant and zero-shot Hexapod, followed by controlled ablations and baseline comparisons to move from a validated proof of concept to a publishable scientific contribution. Live metrics are tracked at https://web.resilient-coder.dev/ant-experiment/.
