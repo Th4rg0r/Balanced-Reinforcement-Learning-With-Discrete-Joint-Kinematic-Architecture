@@ -206,6 +206,23 @@ def compute_composite_benchmark_score(
     return 0.5 * std_ret + 0.5 * ood_ret
 
 
+def _atomic_replace_with_retry(
+    src: Path,
+    dst: Path,
+    max_attempts: int = 12,
+    initial_delay: float = 0.05,
+) -> None:
+    """Atomically replaces `dst` with `src`, retrying transient Windows file locks."""
+    for attempt in range(max_attempts):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError:
+            if attempt == max_attempts - 1:
+                raise
+            time.sleep(min(0.5, initial_delay * (2**attempt)))
+
+
 def save_training_checkpoint(
     path: str | Path,
     seed: int,
@@ -271,7 +288,7 @@ def save_training_checkpoint(
     }
     tmp_path = ckpt_path.with_suffix(".pt.tmp")
     torch.save(payload, tmp_path)
-    tmp_path.replace(ckpt_path)
+    _atomic_replace_with_retry(tmp_path, ckpt_path)
     return ckpt_path
 
 
@@ -285,7 +302,7 @@ def save_progress_metadata(
     tmp_path = target_path.with_suffix(".json.tmp")
     with tmp_path.open("w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2)
-    tmp_path.replace(target_path)
+    _atomic_replace_with_retry(tmp_path, target_path)
     return target_path
 
 
