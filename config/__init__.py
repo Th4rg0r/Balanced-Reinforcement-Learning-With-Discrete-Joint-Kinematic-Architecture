@@ -16,13 +16,13 @@ class LAMCTSConfig:
     obs_dim: int = 27
     max_action_dim: int = 8
     k_tok: int = 8
-    d_model: int = 256
-    n_heads: int = 4
-    l_enc: int = 2
-    latent_dim: int = 256
+    d_model: int = 384
+    n_heads: int = 6
+    l_enc: int = 3
+    latent_dim: int = 384
     joint_ready_mode: bool = True
     joint_ready_require_all_ankles: bool = True
-    num_angle_peaks: int = 2
+    num_angle_peaks: int = 3
     num_torque_peaks: int = 6
     num_peaks: int = 6
     angle_tolerance_deg: float = 5.0
@@ -33,19 +33,19 @@ class LAMCTSConfig:
     marginal_control_mode: bool = True
     control_cond_prob_threshold: float = 0.02
     mcts_step_horizon: int = 4
-    critic_horizon_steps: int = 40
+    critic_horizon_steps: int = 80
     log_std_bounds: Tuple[float, float] = (-2.0, -0.15)
     use_categorical_critic: bool = True
-    support_min: int = -30
-    support_max: int = 60
-    num_bins: int = 181
+    support_min: int = -45
+    support_max: int = 150
+    num_bins: int = 241
     gamma: float = 0.99
     td_steps: int = 5
-    target_tau: float = 0.01
+    target_tau: float = 0.005
     l_dyn: int = 3
     proj_dim: int = 512
-    pred_dim: int = 256
-    unroll_steps: int = 3
+    pred_dim: int = 384
+    unroll_steps: int = 5
     lambda_rep: float = 2.0
     beta_mse: float = 1.0
     lambda_v: float = 1.0
@@ -53,8 +53,8 @@ class LAMCTSConfig:
     lambda_p: float = 1.0
     lambda_ent: float = 0.015
     c_reg: float = 1e-4
-    n_sim: int = 32
-    n_sim_eval: int = 64
+    n_sim: int = 64
+    n_sim_eval: int = 128
     k_act: int = 24
     c_1: float = 1.35
     c_2: float = 19652.0
@@ -81,9 +81,9 @@ class LAMCTSConfig:
     lambda_peak_sep_end: float = 0.03
     min_peak_separation: float = 0.35
     critic_warmup_steps: int = 3000
-    lr: float = 0.00015
+    lr: float = 0.0001
     batch_size: int = 128
-    buffer_capacity: int = 50000
+    buffer_capacity: int = 100000
     context_dim: int = 18
     history_len: int = 6
     latent_ema_decay: float = 0.25
@@ -101,7 +101,7 @@ class BRLConfig:
 
     num_params: int = 18
     param_max: float = 1000.0
-    budget_max: float = 8500.0
+    budget_max: float = 4600.0
     cost_min: float = 0.1
     cost_max: float = 10.0
     target_win_rate: float = 0.50
@@ -126,13 +126,13 @@ class BRLConfig:
     eta_viol: float = 2.0
     beta_ent: float = 0.01
     beta_ent_end: float = 0.002
-    warmup_episodes: int = 150
-    warmup_target_velocity: float = 1.5
+    warmup_episodes: int = 600
+    warmup_target_velocity: float = 0.0
     warmup_vel_window: int = 20
     brl_episodes: int = 10000
     total_episodes: int = 10000
-    warmup_limit: float = 30.0
-    warmup_budget: float = 90.0
+    warmup_limit: float = 45.0
+    warmup_budget: float = 110.0
 
 
 @dataclass
@@ -158,7 +158,7 @@ class AntMorphConfig:
     forward_return_ref: float = 5000.0
     vel_std_threshold: float = 0.0
     vel_shift_factor: float = 3000.0
-    upside_down_time_limit: float = 2.0
+    upside_down_time_limit: float = 0.25
     upside_down_penalty: float = 0.0
     min_healthy_vel: float = 0.0
     stationary_penalty_coef: float = 0.0
@@ -220,7 +220,7 @@ class RunConfig:
     episodes: int = 0  # 0 = brl.total_episodes
     max_steps: int = 0  # 0 = ant_morph.max_episode_steps
     device: str = "cuda"
-    eval_interval: int = 75  # 0 = min(10, episodes)
+    eval_interval: int = 50  # 0 = min(10, episodes)
     checkpoint_interval: int = 500  # 0 = only save best + final checkpoints
     parallel_seeds: int = 3
     gpu_mem_fraction: float = 0.0  # per-process CUDA memory cap (0 = no cap)
