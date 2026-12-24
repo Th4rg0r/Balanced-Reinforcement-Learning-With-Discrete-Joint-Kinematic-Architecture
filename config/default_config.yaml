@@ -109,6 +109,7 @@ brl:
   warmup_episodes: 600
   warmup_target_velocity: 0.0 #1.5   # 20-episode rolling mean x_velocity (m/s) required to exit warmup (0.0 disables)
   warmup_vel_window: 20         # rolling episode window size for warmup velocity gate
+  warmup_target_survival_steps: 900.0 # rolling 20-ep mean survival steps required when warmup_target_velocity <= 0 (0.0 = full step_limit)
   brl_episodes: 10000
   total_episodes: 10000
   warmup_limit: 45.0 #30.0

@@ -333,11 +333,12 @@ Exploration in LA-MCTS is dynamically annealed using the environment's **rolling
 
 ### 2.4 Curriculum Schedule & Warmup
 
-#### `warmup_episodes`, `warmup_target_velocity`, `warmup_vel_window`, `brl_episodes`, and `total_episodes`
-- **Type**: `int` / `float` | **Default**: `warmup_episodes: 150`, `warmup_target_velocity: 2.5`, `warmup_vel_window: 20`, `brl_episodes: 10000`, `total_episodes: 10000`
+#### `warmup_episodes`, `warmup_target_velocity`, `warmup_vel_window`, `warmup_target_survival_steps`, `brl_episodes`, and `total_episodes`
+- **Type**: `int` / `float` | **Default**: `warmup_episodes: 600`, `warmup_target_velocity: 0.0`, `warmup_vel_window: 20`, `warmup_target_survival_steps: 900.0`, `brl_episodes: 10000`, `total_episodes: 10000`
 - **Purpose**:
-  - Episodes `1 .. max(warmup_episodes, velocity gate)`: Extended warmup phase with mild, fixed constraints (`warmup_limit`, `warmup_budget`) so Network 2 (`MorphologicalLimbHead`) and the Critic pre-condition over diverse nominal locomotion trajectories before co-evolutionary BRL ramps up difficulty.
-  - `warmup_target_velocity` (`2.5 m/s`) & `warmup_vel_window` (`20`): Warmup only ends after BOTH `episode_idx > warmup_episodes` AND the rolling `warmup_vel_window`-episode mean effective forward velocity (`x_velocity * min(1, steps / step_limit)`) reaches `warmup_target_velocity` (set `0.0` to fall back to survival-step gating).
+  - Episodes `1 .. max(warmup_episodes, velocity/survival gate)`: Extended warmup phase with mild, fixed constraints (`warmup_limit`, `warmup_budget`) so Network 2 (`MorphologicalLimbHead`) and the Critic pre-condition over diverse nominal locomotion trajectories before co-evolutionary BRL ramps up difficulty.
+  - `warmup_target_velocity` & `warmup_vel_window` (`20`): When `> 0`, warmup only ends after BOTH `episode_idx > warmup_episodes` AND the rolling `warmup_vel_window`-episode mean effective forward velocity (`x_velocity * min(1, steps / step_limit)`) reaches `warmup_target_velocity` (set `0.0` to fall back to survival-step gating).
+  - `warmup_target_survival_steps` (`900.0`): When `warmup_target_velocity <= 0`, warmup only ends once the rolling 20-episode mean survival steps reaches `min(step_limit, warmup_target_survival_steps)` (set `0.0` to require the full `step_limit`).
   - Post-warmup through `brl_episodes`: Active co-evolutionary BRL phase.
 
 #### `warmup_limit` and `warmup_budget`

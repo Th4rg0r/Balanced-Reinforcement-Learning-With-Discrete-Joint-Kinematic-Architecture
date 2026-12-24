@@ -65,7 +65,7 @@ class BRLTrainingOrchestrator:
         1) The configured warmup_episodes (e.g. 80 or 150) have been completed (episode_idx > warmup_episodes), AND
         2) When warmup_target_velocity > 0, the rolling warmup_vel_window-episode mean effective forward velocity
            reaches warmup_target_velocity (e.g. 2.5 m/s); otherwise (<= 0), the running 20-episode survival mean
-           hits step_limit,
+           hits min(step_limit, warmup_target_survival_steps) (or step_limit if warmup_target_survival_steps <= 0),
         whichever comes latest. Once warmup ends and calibrates, it remains ended.
         """
         if self._warmup_calibrated:
@@ -84,7 +84,11 @@ class BRLTrainingOrchestrator:
         if len(self._warmup_survival_steps) < req_window:
             return True
         recent_mean_steps = float(np.mean(self._warmup_survival_steps[-req_window:]))
-        return recent_mean_steps < float(step_limit)
+        raw_target_steps = float(getattr(self.cfg.brl, "warmup_target_survival_steps", 0.0))
+        target_steps = (
+            float(step_limit) if raw_target_steps <= 0.0 else min(float(step_limit), raw_target_steps)
+        )
+        return recent_mean_steps < target_steps
 
     def run_episode(
         self,

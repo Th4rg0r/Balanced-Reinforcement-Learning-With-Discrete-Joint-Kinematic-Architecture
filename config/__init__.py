@@ -129,6 +129,7 @@ class BRLConfig:
     warmup_episodes: int = 600
     warmup_target_velocity: float = 0.0
     warmup_vel_window: int = 20
+    warmup_target_survival_steps: float = 900.0
     brl_episodes: int = 10000
     total_episodes: int = 10000
     warmup_limit: float = 45.0

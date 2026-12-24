@@ -692,3 +692,58 @@ def test_orchestrator_warmup_velocity_rolling_window_gate() -> None:
     assert s52["is_warmup"] is False
 
 
+def test_orchestrator_warmup_survival_step_threshold() -> None:
+    """Verifies warmup_target_survival_steps configures the rolling 20-ep survival exit gate."""
+    from brl_core.orchestrator import BRLTrainingOrchestrator
+    from brl_core.tweaker import StochasticTweakerActorCritic
+    from config import SystemConfig, load_config
+
+    default_cfg = SystemConfig()
+    yaml_cfg = load_config("config/default_config.yaml")
+    assert abs(default_cfg.brl.warmup_target_survival_steps - 900.0) < 1e-9
+    assert abs(yaml_cfg.brl.warmup_target_survival_steps - 900.0) < 1e-9
+
+    class _DummyEnv:
+        def set_parameters(self, w): pass
+        def reset(self): return {"obs": np.zeros(1)}, {}
+        def step(self, a): return {"obs": np.zeros(1)}, 1.0, False, False, {}
+
+    class _DummyAgent:
+        def reset_episode(self): pass
+        def select_action(self, *a, **k): return np.zeros(1), {}
+        def observe_transition(self, *a, **k): pass
+        def train_step(self): return {}
+
+    # 1) Custom threshold 9.0 with step_limit=10: mean 8.95 stays in warmup, 9.0 exits.
+    cfg = SystemConfig()
+    cfg.brl.warmup_episodes = 20
+    cfg.brl.warmup_target_velocity = 0.0
+    cfg.brl.warmup_target_survival_steps = 9.0
+    orch = BRLTrainingOrchestrator(
+        env=_DummyEnv(),
+        agent=_DummyAgent(),
+        tweaker=StochasticTweakerActorCritic(config=cfg.brl, device="cpu"),
+        balancer=DDPGBalancer(config=cfg.brl, device="cpu"),
+        config=cfg,
+    )
+    orch._warmup_survival_steps = [9] * 19 + [8]  # mean 8.95 < 9.0
+    assert orch._is_in_warmup(episode_idx=21, step_limit=10) is True
+    orch._warmup_survival_steps = [9] * 20  # mean 9.0 >= 9.0
+    assert orch._is_in_warmup(episode_idx=21, step_limit=10) is False
+
+    # 2) Threshold 0.0 restores legacy full step_limit requirement.
+    cfg.brl.warmup_target_survival_steps = 0.0
+    orch._warmup_survival_steps = [9] * 20  # mean 9.0 < 10.0
+    assert orch._is_in_warmup(episode_idx=21, step_limit=10) is True
+    orch._warmup_survival_steps = [10] * 20  # mean 10.0 >= 10.0
+    assert orch._is_in_warmup(episode_idx=21, step_limit=10) is False
+
+    # 3) Threshold larger than step_limit clamps to step_limit.
+    cfg.brl.warmup_target_survival_steps = 900.0
+    orch._warmup_survival_steps = [9] * 20  # mean 9.0 < min(10, 900)
+    assert orch._is_in_warmup(episode_idx=21, step_limit=10) is True
+    orch._warmup_survival_steps = [10] * 20  # mean 10.0 >= min(10, 900)
+    assert orch._is_in_warmup(episode_idx=21, step_limit=10) is False
+
+
+
