@@ -308,18 +308,48 @@ class DDPGBalancer(nn.Module):
         limits, budget, costs = self._decode_raw_action(raw_act)
         if not deterministic:
             eff_win = float(state[0]) if ema_win_rate is None else float(ema_win_rate)
-            eff_budget_cap = min(
-                float(self.cfg.budget_max),
-                250.0 + prog * max(0.0, float(self.cfg.budget_max) - 250.0),
+            eff_win = float(np.clip(eff_win, 0.0, 1.0))
+            target_win = float(self.cfg.target_win_rate)
+            struggle_thresh = max(0.05, target_win - 0.10)
+            budget_max = float(self.cfg.budget_max)
+            last_b = float(self.last_budget)
+
+            # Option D2: progress-based cap tightened by a win-rate ceiling when below target
+            prog_cap = min(
+                budget_max,
+                250.0 + prog * max(0.0, budget_max - 250.0),
             )
-            if eff_win < 0.35:
-                budget = min(budget, float(self.last_budget))
+            if eff_win < target_win:
+                win_ratio = eff_win / max(target_win, 1e-6)
+                win_cap = max(
+                    float(self.cfg.warmup_budget),
+                    budget_max * (0.15 + 0.85 * (win_ratio ** 1.5)),
+                )
+                eff_budget_cap = min(prog_cap, win_cap)
             else:
-                max_step_up = max(100.0, 0.15 * float(self.last_budget))
-                budget = min(budget, float(self.last_budget) + max_step_up)
+                eff_budget_cap = prog_cap
+
+            # Options A + B + C: 3-zone smooth win-rate-coupled budget controller
+            if eff_win < struggle_thresh:
+                # Struggling: actively ease budget downward proportional to severity
+                ease_frac = (struggle_thresh - eff_win) / max(struggle_thresh, 1e-6)
+                max_down_rate = 0.15
+                min_budget = min(last_b, max(0.0, 0.25 * float(self.cfg.warmup_budget)))
+                step_down_cap = max(min_budget, last_b * (1.0 - max_down_rate * ease_frac))
+                budget = min(budget, step_down_cap)
+            elif eff_win < target_win:
+                # Below target (losing more than winning): hold / do not allow upward climbs
+                budget = min(budget, last_b)
+            else:
+                # At or above target: allow smooth slew-limited upward ramp scaled by win excess
+                win_excess = (eff_win - target_win) / max(1.0 - target_win, 1e-6)
+                base_step = max(100.0, 0.15 * last_b)
+                max_step_up = base_step * (0.20 + 1.80 * win_excess)
+                budget = min(budget, last_b + max_step_up)
+
             budget = float(np.clip(budget, 0.0, eff_budget_cap))
             raw_act[self.P] = float(
-                np.clip(budget / max(float(self.cfg.budget_max), 1e-6), 0.0, 1.0)
+                np.clip(budget / max(budget_max, 1e-6), 0.0, 1.0)
             )
         self.last_limits = limits
         self.last_budget = budget
@@ -408,7 +438,12 @@ class DDPGBalancer(nn.Module):
                 + F.mse_loss(pred_actions[:, self.P + 1 :], target_costs)
             )
 
-            actor_loss = -q1_pred.mean() + 2.5 * cyber_reg
+            # Option F1: anneal cyber_reg weight from 2.5 (strong early prior) down to 0.35
+            # as the replay buffer fills and the TD3 critic matures.
+            n_trans = len(self.replay_buffer.transitions)
+            reg_decay = min(1.0, max(0.0, float(n_trans - 32) / 500.0))
+            cyber_weight = 2.5 + reg_decay * (0.35 - 2.5)
+            actor_loss = -q1_pred.mean() + cyber_weight * cyber_reg
             self.actor_optimizer.zero_grad()
             actor_loss.backward()
             torch.nn.utils.clip_grad_norm_(self.actor.parameters(), max_norm=2.0)

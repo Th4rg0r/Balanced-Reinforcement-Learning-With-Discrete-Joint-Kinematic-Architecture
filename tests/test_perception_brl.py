@@ -746,4 +746,72 @@ def test_orchestrator_warmup_survival_step_threshold() -> None:
     assert orch._is_in_warmup(episode_idx=21, step_limit=10) is False
 
 
+def test_balancer_budget_controller_abc_d2_f1() -> None:
+    """Verifies A+B+C+D2+F1 budget limiting: active easing, 3-zone gating, smooth ramp, D2 cap, and cyber_reg anneal."""
+    cfg = BRLConfig(
+        num_params=6,
+        budget_max=4600.0,
+        target_win_rate=0.50,
+        warmup_budget=110.0,
+        balancer_noise_std=0.0,
+        balancer_noise_std_end=0.0,
+    )
+    balancer = DDPGBalancer(config=cfg, device="cpu")
+    with torch.no_grad():
+        balancer.actor.net[-2].bias.fill_(6.0)  # actor wants ~budget_max
+
+    # A: Struggling (eff_win=0.0 < 0.40) actively eases budget DOWN even when actor wants max
+    balancer.last_budget = 1000.0
+    s_struggle = balancer.build_state(ema_win_rate=0.0, last_win=0, dominance_score=0.05)
+    _, b_down, _, _ = balancer.select_constraints(
+        s_struggle, warmup=False, deterministic=False, exploration_progress=1.0, ema_win_rate=0.0
+    )
+    assert b_down <= 690.0 + 1e-4  # D2 win_cap = 4600 * 0.15 = 690.0 at eff_win=0.0, prog=1.0
+    # Step-down from a smaller budget strictly decreases by ~15%
+    balancer.last_budget = 400.0
+    _, b_down2, _, _ = balancer.select_constraints(
+        s_struggle, warmup=False, deterministic=False, exploration_progress=1.0, ema_win_rate=0.0
+    )
+    assert abs(b_down2 - 340.0) < 1e-3  # 400 * (1 - 0.15)
+
+    # B: Below-target zone [0.40, 0.50) refuses upward climbs
+    balancer.last_budget = 500.0
+    s_mid = balancer.build_state(ema_win_rate=0.45, last_win=0, dominance_score=0.4)
+    _, b_hold, _, _ = balancer.select_constraints(
+        s_mid, warmup=False, deterministic=False, exploration_progress=1.0, ema_win_rate=0.45
+    )
+    assert b_hold <= 500.0 + 1e-4
+
+    # C: Above-target zone ramps faster at eff_win=0.95 than at eff_win=0.55
+    balancer.last_budget = 1000.0
+    s_ok = balancer.build_state(ema_win_rate=0.55, last_win=1, dominance_score=0.6)
+    _, b_ok, _, _ = balancer.select_constraints(
+        s_ok, warmup=False, deterministic=False, exploration_progress=1.0, ema_win_rate=0.55
+    )
+    balancer.last_budget = 1000.0
+    s_easy = balancer.build_state(ema_win_rate=0.95, last_win=1, dominance_score=0.95)
+    _, b_easy, _, _ = balancer.select_constraints(
+        s_easy, warmup=False, deterministic=False, exploration_progress=1.0, ema_win_rate=0.95
+    )
+    assert 1000.0 < b_ok < b_easy
+
+    # A floor: struggling never drops below 0.25 * warmup_budget
+    balancer.last_budget = 20.0
+    _, b_floor, _, _ = balancer.select_constraints(
+        s_struggle, warmup=False, deterministic=False, exploration_progress=0.0, ema_win_rate=0.0
+    )
+    assert b_floor == pytest.approx(20.0, abs=1e-4)
+
+    # F1: cyber_reg weight anneals down with replay buffer size without errors
+    rng = np.random.default_rng(0)
+    for _ in range(600):
+        st = rng.standard_normal(balancer.state_dim).astype(np.float32)
+        act = rng.uniform(0.1, 0.9, size=balancer.action_dim).astype(np.float32)
+        balancer.replay_buffer.add_transition(st, act, -0.1, st)
+    metrics = balancer.update(batch_size=16)
+    assert np.isfinite(metrics["balancer_q_loss"])
+    assert np.isfinite(metrics["balancer_actor_loss"])
+
+
+
 
