@@ -1190,3 +1190,115 @@ def test_marginal_mode_agent_skips_and_triggers_mcts(monkeypatch):
     calls["n"] = 0
     agent.select_action(obs, deterministic=False)
     assert calls["n"] == 1
+
+
+def test_marginal_control_per_joint_peak_sep_and_torque_floor() -> None:
+    """Options A & B: per-joint separation on angle_mu + torque_mu and annealed torque_mu floor."""
+    from la_mcts.backbone import SelfAttentionBackbone
+    from la_mcts.gmm_heads import MultiPeakGMMActorHead, SupportCriticHead
+    from la_mcts.rep_trainer import ModelRepresentationTrainer
+
+    torch.manual_seed(0)
+    B, K, D, A, M = 2, 1, 16, 8, 3
+    bb = SelfAttentionBackbone(
+        obs_dim=27, k_tok=4, d_model=16, n_heads=2, l_enc=1, latent_dim=D, context_dim=18, history_len=2, max_action_dim=A
+    )
+    actor = MultiPeakGMMActorHead(
+        latent_dim=D,
+        action_dim=A,
+        num_peaks=M,
+        joint_ready_mode=True,
+        marginal_control_mode=True,
+        use_morphological_limbs=True,
+        joints_per_limb=2,
+        log_std_bounds=(-2.0, -0.15),
+    )
+    critic = SupportCriticHead(latent_dim=D, use_categorical=True, support_min=-10.0, support_max=10.0, num_bins=21)
+    trainer = ModelRepresentationTrainer(latent_dim=D, action_dim=A, num_blocks=1, proj_dim=16, pred_dim=16)
+
+    obs_seq = torch.zeros(B, K + 1, 27)
+    act_seq = torch.zeros(B, K, A)
+    rew_seq = torch.zeros(B, K)
+    val_seq = torch.zeros(B, K + 1)
+    samp = torch.zeros(B, K + 1, 4, A)
+    weights = torch.full((B, K + 1, 4), 0.25)
+
+    def _run_with_custom_params(
+        angle_mu_val: torch.Tensor,
+        torque_mu_val: torch.Tensor,
+        action_mask: torch.Tensor | None = None,
+        lambda_torque_floor: float = 0.0,
+    ) -> dict:
+        orig_fn = actor.compute_log_prob_pre_tanh_and_entropy
+
+        def _wrapped(z_t, actions, **kwargs):
+            out = orig_fn(z_t, actions, **kwargs)
+            n = z_t.shape[0]
+            reg = actor._last_marginal_reg
+            assert reg is not None
+            am = angle_mu_val.unsqueeze(0).expand(n, -1, -1).clone().requires_grad_(True)
+            tm = torque_mu_val.unsqueeze(0).expand(n, -1, -1).clone().requires_grad_(True)
+            actor._last_marginal_reg = {
+                "angle_mu": am,
+                "torque_mu": tm,
+                "angle_std_mix": reg["angle_std_mix"],
+                "torque_std_mix": reg["torque_std_mix"],
+                "mask": reg["mask"],
+            }
+            return out
+
+        actor.compute_log_prob_pre_tanh_and_entropy = _wrapped
+        try:
+            _, metrics = trainer.compute_unrolled_loss(
+                obs_seq=obs_seq,
+                action_seq=act_seq,
+                reward_seq=rew_seq,
+                target_value_seq=val_seq,
+                mcts_policy_samples=samp,
+                mcts_policy_weights=weights,
+                backbone=bb,
+                actor_head=actor,
+                critic_head=critic,
+                action_mask=action_mask,
+                lambda_peak_sep=0.5,
+                min_peak_separation=0.35,
+                torque_mu_floor=-1.2,
+                lambda_torque_floor=lambda_torque_floor,
+            )
+            assert actor._last_marginal_reg is None
+            return metrics
+        finally:
+            actor.compute_log_prob_pre_tanh_and_entropy = orig_fn
+
+    # Case 1: Angle peaks widely separated, torque peaks ALL collapsed at 0.0
+    ang_sep = torch.tensor([[-0.9] * A, [0.0] * A, [0.9] * A])
+    trq_col = torch.zeros(M, A)
+    m_col = _run_with_custom_params(ang_sep, trq_col)
+    assert m_col["loss_peak_sep"] > 0.05
+
+    # Case 2: Only L0_ankle (idx 1) has wide separation (0.70+) while L1..L3 ankles are collapsed.
+    # Old cross-leg RMS gave rms([0.7, 0, 0, 0]) == 0.35 -> 0 penalty; per-joint must penalize.
+    trq_single = torch.zeros(M, A)
+    trq_single[:, 1] = torch.tensor([-2.0, 0.0, 2.0])
+    ang_single = torch.zeros(M, A)
+    ang_single[:, 1] = torch.tensor([-2.0, 0.0, 2.0])
+    m_single = _run_with_custom_params(ang_single, trq_single)
+    assert m_single["loss_peak_sep"] > 0.10
+
+    # Case 3 (Option B): L1..L3 torque_mu collapsed below -1.2 (tanh saturation zone)
+    trq_low = torch.full((M, A), -2.5)
+    trq_low[:, 1] = 0.5
+    m_floor_on = _run_with_custom_params(ang_sep, trq_low, lambda_torque_floor=0.25)
+    m_floor_off = _run_with_custom_params(ang_sep, trq_low, lambda_torque_floor=0.0)
+    assert m_floor_on["loss_torque_floor"] > 0.10
+    assert m_floor_off["loss_torque_floor"] == 0.0
+
+    # Case 4: Masking out L3 (idx 6, 7) excludes it from torque_mu floor penalty
+    trq_only_l3_low = torch.zeros(M, A)
+    trq_only_l3_low[:, 6:8] = -2.5
+    mask_3leg = torch.tensor([1, 1, 1, 1, 1, 1, 0, 0], dtype=torch.float32)
+    m_masked = _run_with_custom_params(
+        ang_sep, trq_only_l3_low, action_mask=mask_3leg, lambda_torque_floor=0.25
+    )
+    assert m_masked["loss_torque_floor"] == 0.0
+

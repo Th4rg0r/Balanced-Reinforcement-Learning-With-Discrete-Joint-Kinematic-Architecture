@@ -418,14 +418,18 @@ def test_arena_mode_phase_schedule_and_4_seed_cotraining(tmp_path) -> None:
         assert s_res["arena_mode"] is True
         assert s_res["completed_episodes"] == 6
         assert s_res["total_env_steps"] == 60
-        roles = [ep["role"] for ep in s_res["episodes"]]
-        assert roles.count("actor") == 3
-        assert roles.count("disciple") == 3
-        partners_as_actor = {ep["partner_seed"] for ep in s_res["episodes"] if ep["role"] == "actor"}
-        partners_as_disc = {ep["partner_seed"] for ep in s_res["episodes"] if ep["role"] == "disciple"}
-        expected_others = set(seeds) - {s_res["seed"]}
-        assert partners_as_actor == expected_others
-        assert partners_as_disc == expected_others
+        # Option D: warmup episodes must run solo (no cross-seed replay copying during warmup)
+        warmup_eps = [ep for ep in s_res["episodes"] if ep.get("is_warmup")]
+        post_eps = [ep for ep in s_res["episodes"] if not ep.get("is_warmup")]
+        assert len(warmup_eps) >= 1
+        assert all(ep["role"] == "actor" and ep["partner_seed"] is None for ep in warmup_eps)
+        assert len(post_eps) >= 2
+        assert any(ep["role"] == "actor" and ep["partner_seed"] is not None for ep in post_eps)
+        assert any(ep["role"] == "disciple" and ep["partner_seed"] is not None for ep in post_eps)
+        for ep in post_eps:
+            if ep["partner_seed"] is not None:
+                assert ep["partner_seed"] != s_res["seed"]
+                assert ep["partner_seed"] in seeds
 
         jsonl_f = out_dir / "logs" / f"seed_{s_res['seed']}_progress.jsonl"
         assert jsonl_f.exists()

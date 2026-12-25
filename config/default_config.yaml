@@ -66,6 +66,8 @@ la_mcts:
   lambda_peak_sep: 0.15
   lambda_peak_sep_end: 0.03
   min_peak_separation: 0.35
+  lambda_torque_floor: 0.25
+  torque_mu_floor: -1.2
   critic_warmup_steps: 3000
   lr: 0.0001
   batch_size: 128

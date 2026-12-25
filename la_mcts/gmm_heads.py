@@ -1653,8 +1653,10 @@ class MultiPeakGMMActorHead(nn.Module):
 
         p_s = torch.sigmoid(params.stop_logits).clamp(1e-6, 1.0 - 1e-6)
         ent_stop = -(p_s * torch.log(p_s) + (1.0 - p_s) * torch.log(1.0 - p_s))
-        std_joint = 0.5 * (params.angle_std + params.torque_std)  # (B, M, L, J)
-        std_mix = (p_pk.view(bsz, m_p, 1, 1) * std_joint).sum(dim=1)  # (B, L, J)
+        p_pk_exp = p_pk.view(bsz, m_p, 1, 1)
+        angle_std_mix = (p_pk_exp * params.angle_std).sum(dim=1)  # (B, L, J)
+        torque_std_mix = (p_pk_exp * params.torque_std).sum(dim=1)  # (B, L, J)
+        std_mix = 0.5 * (angle_std_mix + torque_std_mix)  # (B, L, J)
         gauss_joint = 0.5 * math.log(2.0 * math.pi * math.e) + torch.log(std_mix.clamp_min(1e-6))
         denom_j = m_sq.sum(dim=(-2, -1)).clamp_min(1.0)
         mean_std = (std_mix * m_sq).sum(dim=(-2, -1)) / denom_j
@@ -1729,14 +1731,31 @@ class MultiPeakGMMActorHead(nn.Module):
         if not return_mu:
             return lp, total_ent, peak_ent, mean_std
 
-        mu_flat = params.angle_mu.reshape(bsz, m_p, total_j)
-        if mu_flat.shape[-1] < self.action_dim:
-            pad = torch.zeros(
-                bsz, m_p, self.action_dim - mu_flat.shape[-1], device=z_t.device, dtype=z_t.dtype
-            )
-            mu_flat = torch.cat([mu_flat, pad], dim=-1)
-        elif mu_flat.shape[-1] > self.action_dim:
-            mu_flat = mu_flat[..., : self.action_dim]
+        def _align_action_dim(t: torch.Tensor) -> torch.Tensor:
+            if t.shape[-1] < self.action_dim:
+                pad = torch.zeros(
+                    *t.shape[:-1],
+                    self.action_dim - t.shape[-1],
+                    device=z_t.device,
+                    dtype=z_t.dtype,
+                )
+                return torch.cat([t, pad], dim=-1)
+            if t.shape[-1] > self.action_dim:
+                return t[..., : self.action_dim]
+            return t
+
+        mu_flat = _align_action_dim(params.angle_mu.reshape(bsz, m_p, total_j))
+        torque_mu_flat = _align_action_dim(params.torque_mu.reshape(bsz, m_p, total_j))
+        angle_std_flat = _align_action_dim(angle_std_mix.reshape(bsz, total_j))
+        torque_std_flat = _align_action_dim(torque_std_mix.reshape(bsz, total_j))
+        mask_aligned = _align_action_dim(m_sq.reshape(bsz, total_j))
+        self._last_marginal_reg = {
+            "angle_mu": mu_flat,
+            "torque_mu": torque_mu_flat,
+            "angle_std_mix": angle_std_flat,
+            "torque_std_mix": torque_std_flat,
+            "mask": mask_aligned,
+        }
         return lp, total_ent, peak_ent, mean_std, mu_flat
 
     def get_distribution_params(
@@ -2721,6 +2740,7 @@ class MultiPeakGMMActorHead(nn.Module):
         joint_commands: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, ...]:
         """Evaluates pre-tanh GMM log_prob together with entropy stats in a single actor forward pass."""
+        self._last_marginal_reg = None
         if self.joint_ready_mode and self.marginal_control_mode and self.use_morphological_limbs:
             return self._compute_log_prob_and_entropy_marginal_control(
                 z_t=z_t,

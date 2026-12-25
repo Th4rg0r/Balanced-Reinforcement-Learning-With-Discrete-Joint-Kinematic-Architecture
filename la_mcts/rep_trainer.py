@@ -241,6 +241,8 @@ class ModelRepresentationTrainer(nn.Module):
         mcts_joint_commands: Optional[torch.Tensor] = None,
         control_seq: Optional[torch.Tensor] = None,
         unroll_valid_mask: Optional[torch.Tensor] = None,
+        torque_mu_floor: float = -1.2,
+        lambda_torque_floor: float = 0.0,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """Computes K-step unrolled total loss with SimSiam representation consistency.
 
@@ -536,6 +538,9 @@ class ModelRepresentationTrainer(nn.Module):
                 joint_commands=jcmd_flat,
             )
         )
+        marg_reg = getattr(actor_head, "_last_marginal_reg", None)
+        if marg_reg is not None:
+            actor_head._last_marginal_reg = None
         log_probs_seq = log_probs_flat.view(bsz, n_steps, -1)
         loss_p = (
             -torch.sum(weights_seq * log_probs_seq, dim=-1) / active_dims
@@ -574,61 +579,88 @@ class ModelRepresentationTrainer(nn.Module):
         loss_peak_ent = eff_lambda_peak * (peak_floor_penalty - peak_entropy.mean())
 
         # Pairwise geometric separation between GMM peak means tanh(mu_i), tanh(mu_j)
-        # so multi-step mode commitment explores genuinely distinct gaits/postures.
-        # Enforced per DOF group (even/hip vs. odd/ankle) when action_dim >= 2 so
-        # the actor cannot satisfy min_peak_separation solely on hips while collapsing
-        # all GMM peaks on ankles to a static lock.
+        # enforced PER JOINT over active masked DOFs so one wide-separation leg (e.g., L0)
+        # can never mask collapsed peaks on passive legs (L1-L3). In marginal_control_mode,
+        # separation is enforced independently on both angle_mu and torque_mu.
+        def _per_joint_sep_loss(
+            mu_t: torch.Tensor,
+            mask_t: Optional[torch.Tensor],
+            target_sep: float,
+            triu: torch.Tensor,
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
+            sq = torch.tanh(mu_t)
+            pair_d = (sq.unsqueeze(2) - sq.unsqueeze(1)).abs()[:, triu, :]  # (N, P, A)
+            pen = F.relu(target_sep - pair_d)
+            if mask_t is not None:
+                m_j = mask_t.unsqueeze(1).expand_as(pen)
+                denom_j = m_j.sum().clamp_min(1.0)
+                return (pen * m_j).sum() / denom_j, (pair_d * m_j).sum() / denom_j
+            return pen.mean(), pair_d.mean()
+
         m_peaks = mu_flat.size(1)
+        loss_torque_floor = torch.tensor(0.0, device=obs_seq.device, dtype=obs_seq.dtype)
         if m_peaks >= 2:
-            squash_mu = torch.tanh(mu_flat)
-            diff_sq = (squash_mu.unsqueeze(2) - squash_mu.unsqueeze(1)).pow(2)
             triu_mask = torch.triu(
                 torch.ones((m_peaks, m_peaks), device=mu_flat.device, dtype=torch.bool),
                 diagonal=1,
             )
-            if mask_flat is not None:
-                if mask_flat.dim() == 1:
-                    m_exp = mask_flat.view(1, 1, 1, -1)
-                    denom_sep = mask_flat.sum().clamp_min(1.0)
-                else:
-                    m_exp = mask_flat.unsqueeze(1).unsqueeze(1)
-                    denom_sep = mask_flat.sum(dim=-1).clamp_min(1.0).view(-1, 1, 1)
-                rms_dist = torch.sqrt((diff_sq * m_exp).sum(dim=-1) / denom_sep + 1e-6)
-            else:
-                m_exp = None
-                rms_dist = torch.sqrt(diff_sq.mean(dim=-1) + 1e-6)
-            pair_dist = rms_dist[:, triu_mask]
-            peak_mean_sep = pair_dist.mean()
             eff_lambda_sep = max(0.0, float(lambda_peak_sep))
             sep_target = float(min_peak_separation)
-            if mu_flat.size(-1) >= 2:
-                even_sq = diff_sq[..., 0::2]
-                odd_sq = diff_sq[..., 1::2]
-                if m_exp is not None:
-                    m_even = m_exp[..., 0::2]
-                    m_odd = m_exp[..., 1::2]
-                    denom_even = m_even.sum(dim=-1).clamp_min(1.0)
-                    denom_odd = m_odd.sum(dim=-1).clamp_min(1.0)
-                    rms_even = torch.sqrt((even_sq * m_even).sum(dim=-1) / denom_even + 1e-6)
-                    rms_odd = torch.sqrt((odd_sq * m_odd).sum(dim=-1) / denom_odd + 1e-6)
-                else:
-                    rms_even = torch.sqrt(even_sq.mean(dim=-1) + 1e-6)
-                    rms_odd = torch.sqrt(odd_sq.mean(dim=-1) + 1e-6)
-                pair_even = rms_even[:, triu_mask]
-                pair_odd = rms_odd[:, triu_mask]
-                loss_sep_even = F.relu(sep_target - pair_even).mean()
-                loss_sep_odd = F.relu(sep_target - pair_odd).mean()
-                loss_peak_sep = eff_lambda_sep * 0.5 * (loss_sep_even + loss_sep_odd)
+            if marg_reg is not None:
+                marg_mask = marg_reg["mask"]
+                sep_a, dist_a = _per_joint_sep_loss(
+                    marg_reg["angle_mu"], marg_mask, sep_target, triu_mask
+                )
+                sep_t, dist_t = _per_joint_sep_loss(
+                    marg_reg["torque_mu"], marg_mask, sep_target, triu_mask
+                )
+                peak_mean_sep = 0.5 * (dist_a + dist_t)
+                loss_peak_sep = eff_lambda_sep * 0.5 * (sep_a + sep_t)
             else:
-                loss_peak_sep = eff_lambda_sep * F.relu(sep_target - pair_dist).mean()
+                if mask_flat is not None:
+                    sep_mask = (
+                        mask_flat.unsqueeze(0).expand(mu_flat.size(0), -1)
+                        if mask_flat.dim() == 1
+                        else mask_flat
+                    )
+                else:
+                    sep_mask = None
+                sep_all, peak_mean_sep = _per_joint_sep_loss(
+                    mu_flat, sep_mask, sep_target, triu_mask
+                )
+                loss_peak_sep = eff_lambda_sep * sep_all
         else:
             peak_mean_sep = torch.tensor(0.0, device=obs_seq.device, dtype=obs_seq.dtype)
             loss_peak_sep = torch.tensor(0.0, device=obs_seq.device, dtype=obs_seq.dtype)
 
+        # Annealed soft lower bound on per-joint max torque_mu (Option B):
+        # keeps at least one GMM peak per active joint above `torque_mu_floor` during early
+        # exploration so tanh(torque_mu) gradients do not vanish before multi-leg gaits emerge.
+        if marg_reg is not None and float(lambda_torque_floor) > 0.0:
+            marg_mask = marg_reg["mask"]
+            max_t_mu = marg_reg["torque_mu"].max(dim=1).values  # (N, A)
+            t_floor_pen = (
+                F.relu(float(torque_mu_floor) - max_t_mu) * marg_mask
+            ).sum() / marg_mask.sum().clamp_min(1.0)
+            loss_torque_floor = float(lambda_torque_floor) * t_floor_pen
+
         # Per-joint Gaussian std bounds [std_floor, std_ceil]
+        # In marginal_control_mode, apply the floor per joint on both angle_std and torque_std
+        # so passive legs cannot silently collapse std while active legs keep the global mean high.
         std_floor = max(0.05, float(min_policy_std_target))
         std_ceil = max(std_floor + 0.15, 0.45)
-        std_floor_bonus = -F.relu(std_floor - mean_policy_std).mean() * 5.0
+        if marg_reg is not None:
+            marg_mask = marg_reg["mask"]
+            m_denom = marg_mask.sum().clamp_min(1.0)
+            a_floor = (
+                F.relu(std_floor - marg_reg["angle_std_mix"]) * marg_mask
+            ).sum() / m_denom
+            t_floor = (
+                F.relu(std_floor - marg_reg["torque_std_mix"]) * marg_mask
+            ).sum() / m_denom
+            std_floor_bonus = -0.5 * (a_floor + t_floor) * 5.0
+        else:
+            std_floor_bonus = -F.relu(std_floor - mean_policy_std).mean() * 5.0
         std_ceil_penalty = F.relu(mean_policy_std - std_ceil).pow(2).mean() * 5.0
         loss_ent = std_floor_bonus - std_ceil_penalty
 
@@ -640,6 +672,7 @@ class ModelRepresentationTrainer(nn.Module):
             - lambda_ent * loss_ent
             + loss_peak_ent
             + loss_peak_sep
+            + loss_torque_floor
             + c_reg * reg_loss
         )
 
@@ -651,6 +684,7 @@ class ModelRepresentationTrainer(nn.Module):
             "loss_rep": float(loss_rep.detach().item()),
             "loss_peak_ent": float(loss_peak_ent.detach().item()),
             "loss_peak_sep": float(loss_peak_sep.detach().item()),
+            "loss_torque_floor": float(loss_torque_floor.detach().item()),
             "policy_entropy": float(policy_entropy.mean().detach().item()),
             "peak_entropy": float(peak_entropy.mean().detach().item()),
             "peak_ent_floor": float(peak_ent_floor),

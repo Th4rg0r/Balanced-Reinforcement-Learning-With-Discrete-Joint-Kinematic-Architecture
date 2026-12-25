@@ -1160,6 +1160,7 @@ def run_arena_training(
     step_milestones: Optional[List[int]] = None,
     log_dir: Optional[str | Path] = None,
     arena_episodes_per_match: int = 1,
+    delay_during_warmup: bool = True,
 ) -> List[Dict[str, Any]]:
     """Runs multi-seed Arena Mode co-training across `seeds` in phase-permuted actor/disciple rounds."""
     total_seeds = len(seeds)
@@ -1667,9 +1668,46 @@ def run_arena_training(
                         continue
 
                     if actor_needed and disc_needed and disc_st is not None:
-                        ep_start_t = time.time()
                         next_actor_ep = int(actor_st["completed_episodes"]) + 1
                         next_disc_ep = int(disc_st["completed_episodes"]) + 1
+                        pair_in_warmup = bool(
+                            delay_during_warmup
+                            and (
+                                actor_st["orchestrator"]._is_in_warmup(next_actor_ep, max_steps)
+                                or disc_st["orchestrator"]._is_in_warmup(next_disc_ep, max_steps)
+                            )
+                        )
+                        if pair_in_warmup:
+                            # Option D: keep seeds independent during warmup so an early single-leg
+                            # local optimum cannot synchronize the entire Arena fleet via replay copy.
+                            for solo_st, solo_ep in ((actor_st, next_actor_ep), (disc_st, next_disc_ep)):
+                                solo_in_warmup = solo_st["orchestrator"]._is_in_warmup(solo_ep, max_steps)
+                                ep_start_t = time.time()
+                                solo_summary = solo_st["orchestrator"].run_episode(
+                                    episode_idx=solo_ep,
+                                    max_steps=max_steps,
+                                    train_agent_every=train_every,
+                                )
+                                ep_dur = time.time() - ep_start_t
+                                solo_summary["partner_seed"] = None
+                                solo_summary["arena_phase"] = phase_idx
+                                solo_summary["arena_round"] = round_idx
+                                solo_st["completed_episodes"] = solo_ep
+                                _record_seed_episode_post(
+                                    solo_st,
+                                    summary=solo_summary,
+                                    ep_duration=ep_dur,
+                                    role_label=(
+                                        "[ACTOR (Warmup Solo)]"
+                                        if solo_in_warmup
+                                        else "[ACTOR (Solo)]"
+                                    ),
+                                    partner_seed=None,
+                                    phase_idx=phase_idx,
+                                    round_idx=round_idx,
+                                )
+                            continue
+                        ep_start_t = time.time()
                         summary = actor_st["orchestrator"].run_episode(
                             episode_idx=next_actor_ep,
                             max_steps=max_steps,

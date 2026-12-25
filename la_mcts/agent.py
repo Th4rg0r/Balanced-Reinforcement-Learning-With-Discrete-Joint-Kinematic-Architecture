@@ -593,6 +593,9 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             "effective_tau_act": float(self.cfg.tau_act_train),
             "effective_latent_noise_std": float(getattr(self.cfg, "latent_noise_std", 0.08)),
             "effective_lambda_peak_ent": float(getattr(self.cfg, "lambda_peak_ent", 0.15)),
+            "effective_lambda_torque_floor": max(
+                0.0, float(getattr(self.cfg, "lambda_torque_floor", 0.25))
+            ),
             "critic_warmup_scale": (
                 1.0 if int(getattr(self.cfg, "critic_warmup_steps", 5000)) <= 0 else 0.15
             ),
@@ -606,6 +609,14 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
         self._diagnostics["effective_tau_act"] = self.get_current_tau_act_train()
         self._diagnostics["effective_latent_noise_std"] = self.get_current_latent_noise_std()
         self._diagnostics["effective_lambda_peak_ent"] = self.get_current_lambda_peak_ent()
+        self._diagnostics["effective_lambda_torque_floor"] = (
+            self.get_current_lambda_torque_floor()
+        )
+
+    def get_current_lambda_torque_floor(self) -> float:
+        """Returns the annealed torque_mu floor penalty weight (decays to 0 with exploration progress)."""
+        base = float(getattr(self.cfg, "lambda_torque_floor", 0.25))
+        return max(0.0, base * (1.0 - float(self.exploration_progress)))
 
     def get_current_std_target(self) -> float:
         """Returns the annealed policy std floor target interpolating from start to end with exploration progress."""
@@ -1981,8 +1992,11 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
         eff_peak_floor_ratio = self.get_current_peak_entropy_floor_ratio()
         eff_lambda_peak_sep = self.get_current_lambda_peak_sep()
         eff_min_peak_sep = float(getattr(self.cfg, "min_peak_separation", 0.40))
+        eff_lambda_torque_floor = self.get_current_lambda_torque_floor()
+        eff_torque_mu_floor = float(getattr(self.cfg, "torque_mu_floor", -1.2))
         self._diagnostics["critic_warmup_scale"] = warmup_scale
         self._diagnostics["effective_lambda_peak_ent"] = eff_lambda_peak_ent
+        self._diagnostics["effective_lambda_torque_floor"] = eff_lambda_torque_floor
 
         self.optimizer.zero_grad()
         total_loss, metrics = self.rep_trainer.compute_unrolled_loss(
@@ -2018,6 +2032,8 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             mcts_joint_commands=jcmd_batch,
             control_seq=ctrl_batch,
             unroll_valid_mask=valid_mask_batch,
+            torque_mu_floor=eff_torque_mu_floor,
+            lambda_torque_floor=eff_lambda_torque_floor,
         )
         total_loss.backward()
         torch.nn.utils.clip_grad_norm_(

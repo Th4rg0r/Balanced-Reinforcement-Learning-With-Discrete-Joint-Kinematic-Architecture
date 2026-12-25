@@ -80,6 +80,8 @@ class LAMCTSConfig:
     lambda_peak_sep: float = 0.15
     lambda_peak_sep_end: float = 0.03
     min_peak_separation: float = 0.35
+    lambda_torque_floor: float = 0.25
+    torque_mu_floor: float = -1.2
     critic_warmup_steps: int = 3000
     lr: float = 0.0001
     batch_size: int = 128

@@ -174,10 +174,11 @@ This document provides a comprehensive reference for every configuration paramet
   - `lambda_p: 1.0`: Weight of the policy prior cross-entropy loss against MCTS search policy $\pi_{\text{mcts}}$ (ramped by `critic_warmup_steps` during pre-conditioning).
   - `lambda_ent: 0.03`: Weight of the per-joint Gaussian standard-deviation floor/ceiling regularization (`std_floor` $\to$ `std_ceil`).
   - `lambda_peak_ent: 0.15` $\to$ `lambda_peak_ent_end: 0.02`: Decaying weight on the GMM categorical mixture-weight entropy $H(\pi)$ (with `peak_entropy_floor_ratio: 0.70` $\to$ `0.0`) to prevent premature mode collapse without forcing destructive per-joint variance.
-  - `lambda_peak_sep: 0.25` $\to$ `lambda_peak_sep_end: 0.05` (`min_peak_separation: 0.40`): Decaying pairwise RMS separation penalty between GMM peak means $\tanh(\mu_i), \tanh(\mu_j)$ so modes represent genuinely distinct gaits/postures.
+  - `lambda_peak_sep: 0.25` $\to$ `lambda_peak_sep_end: 0.05` (`min_peak_separation: 0.40`): Decaying pairwise separation penalty between GMM peak means $\tanh(\mu_i), \tanh(\mu_j)$ enforced per active joint (and separately on `angle_mu` and `torque_mu` in `marginal_control_mode`) so one active leg cannot mask collapsed peaks on passive legs.
+  - `lambda_torque_floor: 0.25` (`torque_mu_floor: -1.2`): Annealed soft lower bound on each active joint's highest `torque_mu` peak ($\text{ReLU}(\text{torque\_mu\_floor} - \max_m \mu_{m,\text{torque}})$), decaying linearly to `0.0` with `exploration_progress` to prevent early `tanh` gradient vanishing (`torque_pos` near `0`) without constraining the converged policy. Set `lambda_torque_floor: 0.0` to disable.
 - **Training Impact**:
   - Balanced multi-task loss objective:
-    $$\mathcal{L}_{\text{total}} = \lambda_p \mathcal{L}_{\text{policy}} + \lambda_v \mathcal{L}_{\text{value}} + \lambda_r \mathcal{L}_{\text{reward}} + \lambda_{\text{rep}} \mathcal{L}_{\text{rep}} - \lambda_{\text{ent}} \mathcal{L}_{\text{ent}} + \mathcal{L}_{\text{peak\_ent}} + \mathcal{L}_{\text{peak\_sep}} + c_{\text{reg}} \|\theta\|_2^2$$
+    $$\mathcal{L}_{\text{total}} = \lambda_p \mathcal{L}_{\text{policy}} + \lambda_v \mathcal{L}_{\text{value}} + \lambda_r \mathcal{L}_{\text{reward}} + \lambda_{\text{rep}} \mathcal{L}_{\text{rep}} - \lambda_{\text{ent}} \mathcal{L}_{\text{ent}} + \mathcal{L}_{\text{peak\_ent}} + \mathcal{L}_{\text{peak\_sep}} + \mathcal{L}_{\text{torque\_floor}} + c_{\text{reg}} \|\theta\|_2^2$$
 
 #### `c_reg`
 - **Type**: `float` | **Default**: `0.0001` ($10^{-4}$)
@@ -229,6 +230,7 @@ Exploration in LA-MCTS is dynamically annealed using the environment's **rolling
 - **`latent_noise_std` / `latent_noise_std_end`** (`0.08` $\to$ `0.0`, Point A): Scale of temporally correlated OU perturbation $\delta_z$ added to the shared root latent representation (`min_max_normalize(z_cum + delta_z)`) seen by `MorphologicalLimbHead` (while Critic and dynamics keep clean $z$), so all limbs explore coherent whole-body intentions simultaneously.
 - **`mode_hold_steps` / `mode_commitment_prob`** (`8` $\to$ `1` steps / `0.70` $\to$ `0.0`, Point B): Holds the active global latent intention $\delta_z$ and biases MCTS root candidate sampling toward the committed GMM peak for `mode_hold_steps`, letting MuJoCo physics accumulate torso momentum across steps.
 - **`lambda_peak_ent` / `lambda_peak_ent_end` / `peak_entropy_floor_ratio`** (`0.15` $\to$ `0.02`, floor `0.70` $\to$ `0.0` of $\log M$, Point C): Decaying categorical entropy regularization and entropy floor on the GMM mixture weights $H(\pi)$ across all unroll steps, keeping distribution modes alive without inflating per-joint Gaussian variance.
+- **`lambda_torque_floor` / `torque_mu_floor`** (`0.25` $\to$ `0.0`, floor `-1.2`, pre-tanh space): Keeps at least one GMM torque peak per active joint above `torque_mu_floor` during early exploration (`0.25 * (1 - exploration_progress)`). At `-1.2`, `torque_pos = 0.5 * (tanh(-1.2) + 1) ≈ 0.083` and the `tanh` gradient remains healthy (`~0.15` vs `~0.013` at `-2.5`), preventing passive legs from locking near zero early in training.
 - **`critic_warmup_steps`** (`5000`, Point D): Transitions over which Critic and World Model train at full weight while actor policy cross-entropy (`lambda_p`) and MCTS Q-advantage weight ramp from `0.15` to `1.0`.
 
 ---
