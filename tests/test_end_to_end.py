@@ -400,10 +400,17 @@ def test_arena_mode_phase_schedule_and_4_seed_cotraining(tmp_path) -> None:
         assert actor_counts[s] == 3
         assert disciple_counts[s] == 3
 
+    from config import load_config, save_config
+
+    test_cfg = load_config("config/default_config.yaml")
+    test_cfg.run.arena_start_episode = 0
+    test_cfg_path = tmp_path / "arena_test_cfg.yaml"
+    save_config(test_cfg, test_cfg_path)
+
     out_dir = tmp_path / "arena_4seed_test"
     res = run_train_main(
         [
-            "--config", "config/default_config.yaml",
+            "--config", str(test_cfg_path),
             "--seeds", "4",
             "--episodes", "6",
             "--max-steps", "10",
@@ -437,4 +444,40 @@ def test_arena_mode_phase_schedule_and_4_seed_cotraining(tmp_path) -> None:
         assert len(lines) == 6
         assert [rec["episode"] for rec in lines] == [1, 2, 3, 4, 5, 6]
         assert all(isinstance(rec.get("ts"), str) and len(rec["ts"]) == 19 for rec in lines)
+
+
+def test_arena_start_episode_overrides_warmup_delay(tmp_path) -> None:
+    """Explicit arena_start_episode starts round-robin pairing before warmup ends."""
+    from config import load_config, save_config
+
+    test_cfg = load_config("config/default_config.yaml")
+    test_cfg.brl.total_episodes = 4
+    test_cfg.brl.warmup_episodes = 10
+    test_cfg.brl.warmup_target_survival_steps = 900.0
+    test_cfg.run.arena_start_episode = 3
+    test_cfg_path = tmp_path / "arena_start_ep_cfg.yaml"
+    save_config(test_cfg, test_cfg_path)
+
+    out_dir = tmp_path / "arena_start_ep_test"
+    res = run_train_main(
+        [
+            "--config", str(test_cfg_path),
+            "--seeds", "2",
+            "--episodes", "4",
+            "--max-steps", "5",
+            "--n-sim", "2",
+            "--arena-mode",
+            "--arena-episodes-per-match", "1",
+            "--output-dir", str(out_dir),
+        ]
+    )
+    assert len(res["seeds"]) == 2
+    for s_res in res["seeds"]:
+        eps = s_res["episodes"]
+        # All episodes are still in warmup, yet pairing must start at episode 3
+        assert all(ep.get("is_warmup") for ep in eps)
+        early = [ep for ep in eps if ep["episode"] < 3]
+        late = [ep for ep in eps if ep["episode"] >= 3]
+        assert all(ep["role"] == "actor" and ep["partner_seed"] is None for ep in early)
+        assert all(ep["partner_seed"] is not None for ep in late)
 

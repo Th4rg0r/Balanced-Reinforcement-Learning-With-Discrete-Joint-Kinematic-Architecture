@@ -67,7 +67,7 @@ la_mcts:
   lambda_peak_sep_end: 0.03
   min_peak_separation: 0.35
   lambda_torque_floor: 0.25
-  torque_mu_floor: -1.2
+  torque_mu_floor: -0.4
   critic_warmup_steps: 3000
   lr: 0.0001
   batch_size: 128
@@ -91,7 +91,7 @@ brl:
   tau_s: 500.0
   initial_r_ref: 0.0
   benchmark_r_ref: 6169.54
-  min_win_velocity: 0.15    # minimum mean x_velocity (m/s) required to count as a WIN (0.0 disables)
+  min_win_velocity: 0.09    # minimum mean x_velocity (m/s) required to count as a WIN (0.0 disables)
   r_ref_target_mult: 1.02   # multiplier on episode_return when raising r_ref (>1.0 keeps duel challenging)
   window_k_w: 20
   alpha_eq: 10.0
@@ -108,10 +108,10 @@ brl:
   eta_viol: 2.0
   beta_ent: 0.01
   beta_ent_end: 0.002
-  warmup_episodes: 50
+  warmup_episodes: 300
   warmup_target_velocity: 0.0 #1.5   # 20-episode rolling mean x_velocity (m/s) required to exit warmup (0.0 disables)
   warmup_vel_window: 20         # rolling episode window size for warmup velocity gate
-  warmup_target_survival_steps: 1.0 # rolling 20-ep mean survival steps required when warmup_target_velocity <= 0 (0.0 = full step_limit)
+  warmup_target_survival_steps: 900.0 # rolling 20-ep mean survival steps required when warmup_target_velocity <= 0 (0.0 = full step_limit)
   brl_episodes: 10000
   total_episodes: 10000
   warmup_limit: 45.0 #30.0
@@ -182,3 +182,4 @@ run:
   gpu_mem_fraction: 0.0
   arena_mode: true     # multi-seed Arena Mode co-training (active actors + 1-on-1 offline actor-critic disciples)
   arena_episodes_per_match: 1 # episodes per round pairing before rotating within the phase
+  arena_start_episode: 50 # 1-based episode to start round-robin pairing (0 = wait for warmup end)

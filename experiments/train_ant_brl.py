@@ -1161,6 +1161,7 @@ def run_arena_training(
     log_dir: Optional[str | Path] = None,
     arena_episodes_per_match: int = 1,
     delay_during_warmup: bool = True,
+    arena_start_episode: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Runs multi-seed Arena Mode co-training across `seeds` in phase-permuted actor/disciple rounds."""
     total_seeds = len(seeds)
@@ -1198,6 +1199,11 @@ def run_arena_training(
             total_episodes=episodes,
         )
     sys_cfg = replace(cfg, la_mcts=la_cfg, brl=brl_cfg)
+    eff_arena_start = (
+        max(0, int(arena_start_episode))
+        if arena_start_episode is not None
+        else max(0, int(getattr(cfg.run, "arena_start_episode", 0)))
+    )
     train_every = (
         int(sys_cfg.la_mcts.train_every_steps)
         if int(sys_cfg.la_mcts.train_every_steps) > 0
@@ -1670,13 +1676,19 @@ def run_arena_training(
                     if actor_needed and disc_needed and disc_st is not None:
                         next_actor_ep = int(actor_st["completed_episodes"]) + 1
                         next_disc_ep = int(disc_st["completed_episodes"]) + 1
-                        pair_in_warmup = bool(
-                            delay_during_warmup
-                            and (
-                                actor_st["orchestrator"]._is_in_warmup(next_actor_ep, max_steps)
-                                or disc_st["orchestrator"]._is_in_warmup(next_disc_ep, max_steps)
+                        if eff_arena_start > 0:
+                            pair_in_warmup = bool(
+                                next_actor_ep < eff_arena_start
+                                or next_disc_ep < eff_arena_start
                             )
-                        )
+                        else:
+                            pair_in_warmup = bool(
+                                delay_during_warmup
+                                and (
+                                    actor_st["orchestrator"]._is_in_warmup(next_actor_ep, max_steps)
+                                    or disc_st["orchestrator"]._is_in_warmup(next_disc_ep, max_steps)
+                                )
+                            )
                         if pair_in_warmup:
                             # Option D: keep seeds independent during warmup so an early single-leg
                             # local optimum cannot synchronize the entire Arena fleet via replay copy.

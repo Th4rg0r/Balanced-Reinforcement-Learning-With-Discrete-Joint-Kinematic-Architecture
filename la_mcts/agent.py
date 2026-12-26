@@ -1993,7 +1993,7 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
         eff_lambda_peak_sep = self.get_current_lambda_peak_sep()
         eff_min_peak_sep = float(getattr(self.cfg, "min_peak_separation", 0.40))
         eff_lambda_torque_floor = self.get_current_lambda_torque_floor()
-        eff_torque_mu_floor = float(getattr(self.cfg, "torque_mu_floor", -1.2))
+        eff_torque_mu_floor = float(getattr(self.cfg, "torque_mu_floor", -0.4))
         self._diagnostics["critic_warmup_scale"] = warmup_scale
         self._diagnostics["effective_lambda_peak_ent"] = eff_lambda_peak_ent
         self._diagnostics["effective_lambda_torque_floor"] = eff_lambda_torque_floor

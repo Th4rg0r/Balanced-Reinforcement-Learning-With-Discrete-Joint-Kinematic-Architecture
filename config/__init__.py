@@ -81,7 +81,7 @@ class LAMCTSConfig:
     lambda_peak_sep_end: float = 0.03
     min_peak_separation: float = 0.35
     lambda_torque_floor: float = 0.25
-    torque_mu_floor: float = -1.2
+    torque_mu_floor: float = -0.4
     critic_warmup_steps: int = 3000
     lr: float = 0.0001
     batch_size: int = 128
@@ -128,7 +128,7 @@ class BRLConfig:
     eta_viol: float = 2.0
     beta_ent: float = 0.01
     beta_ent_end: float = 0.002
-    warmup_episodes: int = 600
+    warmup_episodes: int = 300
     warmup_target_velocity: float = 0.0
     warmup_vel_window: int = 20
     warmup_target_survival_steps: float = 900.0
@@ -229,6 +229,7 @@ class RunConfig:
     gpu_mem_fraction: float = 0.0  # per-process CUDA memory cap (0 = no cap)
     arena_mode: bool = True
     arena_episodes_per_match: int = 1
+    arena_start_episode: int = 50  # 1-based episode to start round-robin pairing (0 = wait for warmup end)
 
 
 @dataclass

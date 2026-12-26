@@ -1302,3 +1302,15 @@ def test_marginal_control_per_joint_peak_sep_and_torque_floor() -> None:
     )
     assert m_masked["loss_torque_floor"] == 0.0
 
+
+def test_default_torque_mu_floor_is_raised_option_a() -> None:
+    """Option A: default torque_mu_floor is -0.4 (~31% torque) in dataclass and YAML."""
+    from config import SystemConfig, load_config
+
+    assert SystemConfig().la_mcts.torque_mu_floor == pytest.approx(-0.4)
+    y_cfg = load_config("config/default_config.yaml")
+    assert y_cfg.la_mcts.torque_mu_floor == pytest.approx(-0.4)
+    assert y_cfg.brl.warmup_episodes == 300
+    assert y_cfg.brl.warmup_target_survival_steps == pytest.approx(900.0)
+    assert y_cfg.run.arena_start_episode == 50
+
