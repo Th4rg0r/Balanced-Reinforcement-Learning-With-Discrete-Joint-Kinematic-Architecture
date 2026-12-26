@@ -28,13 +28,15 @@ def test_gate1_backbone_normalization_bounds() -> None:
 
     assert z_t.shape == (16, 256)
     assert torch.all(torch.isfinite(z_t))
-    assert float(z_t.min().item()) >= 0.0
-    assert float(z_t.max().item()) <= 1.0
-    # Min-Max scaling maps each row's minimum to 0.0 and maximum to ~1.0
-    row_mins = z_t.min(dim=-1)[0]
-    row_maxs = z_t.max(dim=-1)[0]
-    assert torch.allclose(row_mins, torch.zeros_like(row_mins), atol=1e-5)
-    assert torch.allclose(row_maxs, torch.ones_like(row_maxs), atol=1e-4)
+    assert float(z_t.min().item()) > 0.0
+    assert float(z_t.max().item()) < 1.0
+    # Smooth sigmoid(LayerNorm(x)) stays strictly inside (0, 1) with non-degenerate spread
+    row_stds = z_t.std(dim=-1)
+    assert float(row_stds.min().item()) > 0.05
+    # Verify dense gradients across coordinates (unlike sparse argmin/argmax scaling)
+    obs_g = torch.randn(2, 27, requires_grad=True)
+    backbone(obs_g).sum().backward()
+    assert obs_g.grad is not None and torch.all(torch.isfinite(obs_g.grad))
 
 
 def test_gate1_gmm_actor_head_1000_points() -> None:
@@ -221,8 +223,8 @@ def test_combine_cumulative_rep_bounds_and_fixed_point() -> None:
     assert torch.equal(combine_cumulative_rep(cur, None, alpha=0.4), cur)
     assert torch.equal(combine_cumulative_rep(cur, cur, alpha=0.0), cur)
 
-    # Fixed point: min_max_normalize(cur + 0.4 * cur) == min_max_normalize(cur)
-    # when cur is already min-max normalized in [0, 1]
+    # Fixed point: convex EMA (1 - alpha) * cur + alpha * cur == cur
+    # for any normalized latent representation in [0, 1]^d
     c_min = cur.min(dim=-1, keepdim=True).values
     c_max = cur.max(dim=-1, keepdim=True).values
     cur_norm = (cur - c_min) / (c_max - c_min)
@@ -960,3 +962,115 @@ def test_multi_step_control_mapper_and_40_step_horizon_critic() -> None:
     agent2.load_state_dict(sd)
     assert torch.allclose(agent2.rep_trainer.action_emb[0].weight[:, :8], w[:, :8])
     assert float(agent2.rep_trainer.action_emb[0].weight[:, 8:].abs().sum()) == 0.0
+
+
+def test_math_soundness_fixes_regression() -> None:
+    """Verifies done head masking, step_valid_mask, hist_limb_kinematics, T=1 priors, tau_act, and support range."""
+    from config import load_config
+    from la_mcts.agent import EpisodeTrajectory, build_step_hist_limb_kinematics
+
+    torch.manual_seed(19)
+    np.random.seed(19)
+
+    # 1) Tightened symlog support range matches across dataclass and YAML
+    default_cfg = LAMCTSConfig()
+    yaml_cfg = load_config("config/default_config.yaml").la_mcts
+    assert default_cfg.support_min == -15 and default_cfg.support_max == 35
+    assert yaml_cfg.support_min == -15 and yaml_cfg.support_max == 35
+
+    # 2) build_step_hist_limb_kinematics aligns slots with build_step_history
+    traj = EpisodeTrajectory()
+    for t in range(4):
+        traj.obs.append(np.full(10, float(t + 1), dtype=np.float32))
+        traj.actions.append(np.zeros(4, dtype=np.float32))
+        traj.rewards.append(1.0)
+        traj.limb_kinematics_seq.append(np.full((4, 27), float(t + 1) * 0.1, dtype=np.float32))
+    hk = build_step_hist_limb_kinematics(traj, step=2, history_len=3)
+    assert hk is not None and hk.shape == (3, 4, 27)
+    assert np.allclose(hk[0], 0.0)  # t = -1 padded
+    assert np.allclose(hk[1], 0.1)  # t = 0
+    assert np.allclose(hk[2], 0.2)  # t = 1
+
+    # 3) ModelRepresentationTrainer.forward_with_done & loss_done in compute_unrolled_loss
+    backbone = SelfAttentionBackbone(
+        obs_dim=10, max_action_dim=4, context_dim=6, k_tok=4, d_model=32, n_heads=2, l_enc=1,
+        latent_dim=32, history_len=2,
+    )
+    actor = MultiPeakGMMActorHead(
+        latent_dim=32, action_dim=8, num_peaks=3, joints_per_limb=2,
+        joint_ready_mode=True, marginal_control_mode=True,
+    )
+    critic = SupportCriticHead(latent_dim=32, use_categorical=True, support_min=-15, support_max=35, num_bins=61)
+    rep = ModelRepresentationTrainer(latent_dim=32, action_dim=8, num_blocks=1, proj_dim=32, pred_dim=32)
+
+    z = torch.rand(2, 32)
+    a = torch.rand(2, 8)
+    z_n, r_n, d_n = rep.forward_with_done(z, a)
+    assert z_n.shape == (2, 32) and r_n.shape == (2, 1) and d_n.shape == (2, 1)
+    assert float(d_n.min().item()) > 0.0 and float(d_n.max().item()) < 1.0
+    # Negative bias initialization (-4.0) keeps initial done probability low
+    assert float(d_n.mean().item()) < 0.2
+
+    # 4) Marginal control mode uses uniform priors at temperature=1.0 without mode commitment
+    kin = torch.rand(4, 27)
+    _, priors_t1 = actor.sample_actions_marginal_control(
+        torch.rand(32), k_act=8, temperature=1.0, limb_kinematics=kin, committed_peak=None
+    )
+    expected_unif = torch.full((8,), 1.0 / 8.0)
+    torch.testing.assert_close(priors_t1, expected_unif, atol=1e-6, rtol=1e-6)
+
+    # 5) MCTS search masks future bootstrapped value when done_prob -> 1.0
+    with torch.no_grad():
+        rep.done_head[-1].bias.fill_(10.0)  # d_hat ≈ 1.0
+        critic.value_net.bias.fill_(5.0)
+        rep.reward_head[-1].bias.fill_(2.0)
+    mcts_term = SampledContinuousMCTS(
+        actor_head=actor, critic_head=critic, rep_trainer=rep, n_sim=8, k_act=4,
+    )
+    _, _, _, root_val_term, root_node_term = mcts_term.search(
+        torch.rand(32), deterministic=True, limb_kinematics=kin
+    )
+    assert np.all(root_node_term.dones > 0.99)
+    # With r_hat ≈ 2 and cont ≈ 0, root Q values stay near immediate reward (~2), not r + disc*V
+    visited = root_node_term.visit_counts > 0
+    assert np.allclose(root_node_term.q_values[visited], root_node_term.rewards[visited], atol=0.5)
+
+    # 6) MCTS search respects tau_act < 0.1 (no longer clamped at 0.1)
+    with torch.no_grad():
+        rep.done_head[-1].bias.fill_(-4.0)
+    mcts_temp = SampledContinuousMCTS(
+        actor_head=actor, critic_head=critic, rep_trainer=rep, n_sim=12, k_act=4,
+    )
+    np.random.seed(123)
+    torch.manual_seed(123)
+    _, pw_002, _, _, _ = mcts_temp.search(torch.rand(32), deterministic=False, tau_act=0.02, limb_kinematics=kin)
+    np.random.seed(123)
+    torch.manual_seed(123)
+    _, pw_010, _, _, _ = mcts_temp.search(torch.rand(32), deterministic=False, tau_act=0.10, limb_kinematics=kin)
+    assert float(np.max(pw_002)) >= float(np.max(pw_010)) - 1e-6
+
+    # 7) step_valid_mask & done_seq work end-to-end inside compute_unrolled_loss
+    obs_seq = torch.randn(2, 3, 10)
+    act_seq = torch.randn(2, 2, 8)
+    rew_seq = torch.ones(2, 2)
+    val_seq = torch.ones(2, 3)
+    samp_seq = torch.randn(2, 3, 4, 8).clamp(-0.9, 0.9)
+    w_seq = torch.full((2, 3, 4), 0.25)
+    sv_mask = torch.tensor([[1.0, 1.0, 0.0], [1.0, 1.0, 1.0]])
+    done_seq = torch.tensor([[0.0, 1.0], [0.0, 0.0]])
+    loss, metrics = rep.compute_unrolled_loss(
+        obs_seq=obs_seq,
+        action_seq=act_seq,
+        reward_seq=rew_seq,
+        target_value_seq=val_seq,
+        mcts_policy_samples=samp_seq,
+        mcts_policy_weights=w_seq,
+        backbone=backbone,
+        actor_head=actor,
+        critic_head=critic,
+        step_valid_mask=sv_mask,
+        done_seq=done_seq,
+    )
+    assert torch.isfinite(loss)
+    assert "loss_done" in metrics and metrics["loss_done"] > 0.0 and np.isfinite(metrics["loss_done"])
+

@@ -30,6 +30,7 @@ class MCTSNode:
         "virtual_counts",
         "q_values",
         "rewards",
+        "dones",
         "children",
         "total_visits",
         "v_value",
@@ -78,6 +79,7 @@ class MCTSNode:
         self.virtual_counts: np.ndarray = np.zeros(k_act, dtype=np.int32)
         self.q_values: np.ndarray = np.zeros(k_act, dtype=np.float64)
         self.rewards: np.ndarray = np.zeros(k_act, dtype=np.float64)
+        self.dones: np.ndarray = np.zeros(k_act, dtype=np.float64)
         self.children: Dict[int, MCTSNode] = {}
         self.total_visits: int = 0
 
@@ -360,7 +362,13 @@ class SampledContinuousMCTS:
                     step_input = torch.stack(chosen_controls, dim=0)  # (B, L, J, 3)
                 else:
                     step_input = a_batch
-                z_next_batch, r_hat_batch = self.rep_trainer(z_batch, step_input)
+                if hasattr(self.rep_trainer, "forward_with_done"):
+                    z_next_batch, r_hat_batch, d_hat_batch = self.rep_trainer.forward_with_done(
+                        z_batch, step_input
+                    )
+                else:
+                    z_next_batch, r_hat_batch = self.rep_trainer(z_batch, step_input)
+                    d_hat_batch = torch.zeros_like(r_hat_batch)
                 z_cum_next_batch = combine_cumulative_rep(
                     z_next_batch,
                     z_cum_parent_batch,
@@ -387,10 +395,12 @@ class SampledContinuousMCTS:
                     priors_np = None
 
                 r_np = r_hat_batch.squeeze(-1).detach().cpu().numpy()
+                d_np = d_hat_batch.squeeze(-1).detach().cpu().numpy()
                 v_np = v_next_batch.detach().cpu().numpy()
 
                 if r_np.ndim == 0:
                     r_np = np.array([float(r_np)])
+                    d_np = np.array([float(d_np)])
                     v_np = np.array([float(v_np)])
                     if priors_np is not None:
                         priors_np = priors_np[np.newaxis, :]
@@ -398,8 +408,10 @@ class SampledContinuousMCTS:
                 for b_idx, search_path in enumerate(pending_paths):
                     parent_node, edge_idx = search_path[-1]
                     r_val = float(r_np[b_idx])
+                    d_val = float(np.clip(d_np[b_idx], 0.0, 1.0))
                     v_val = float(v_np[b_idx])
                     parent_node.rewards[edge_idx] = r_val
+                    parent_node.dones[edge_idx] = d_val
 
                     if not is_final_batch:
                         child_node = MCTSNode(
@@ -421,11 +433,12 @@ class SampledContinuousMCTS:
                         )
                         parent_node.children[edge_idx] = child_node
 
-                    # Backpropagate bootstrapped L-k return and convert virtual visit to real visit
+                    # Backpropagate bootstrapped L-k return with termination masking
                     g_return = v_val
                     stage_disc = self.stage_discount
                     for node_k, idx_k in reversed(search_path):
-                        g_return = float(node_k.rewards[idx_k]) + stage_disc * g_return
+                        cont = max(0.0, 1.0 - float(node_k.dones[idx_k]))
+                        g_return = float(node_k.rewards[idx_k]) + cont * stage_disc * g_return
                         node_k.virtual_counts[idx_k] -= 1
                         n_prev = node_k.visit_counts[idx_k]
                         node_k.q_values[idx_k] = (
@@ -449,7 +462,7 @@ class SampledContinuousMCTS:
                 policy_weights = exp_w / np.sum(exp_w)
                 chosen_idx = best_idx
             else:
-                eff_temp = max(float(temp_act), 0.1)
+                eff_temp = max(float(temp_act), 1e-2)
                 logits_mcts = (
                     np.log(np.maximum(counts_f, 1e-8)) + eff_q_adv * q_root_norm
                 ) / eff_temp

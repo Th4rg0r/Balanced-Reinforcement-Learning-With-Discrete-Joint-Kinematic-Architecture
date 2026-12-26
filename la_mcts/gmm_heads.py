@@ -1486,8 +1486,6 @@ class MultiPeakGMMActorHead(nn.Module):
         n_l = params_targ.angle_mu.shape[2]
         n_j = params_targ.angle_mu.shape[3]
         ankle_w = self._ankle_weight(action_mask, bsz, n_l, n_j, device, dtype)  # (B, A)
-        n_act = ankle_w.sum(dim=-1).clamp_min(1.0)
-        norm = (0.5 * n_act).clamp_min(1.0).unsqueeze(-1)  # ~ number of active limbs
         j_ranges_exp, cur_angles, cur_qvels = self._resolve_joint_context(
             n_l, n_j, device, dtype, limb_kinematics
         )
@@ -1552,28 +1550,78 @@ class MultiPeakGMMActorHead(nn.Module):
                     .unsqueeze(1)
                     .expand(bsz, m_p, n_l, n_j)
                 )
-            angle_norm = torch.tanh(u_a)
-            torque_pos = torch.clamp(0.5 * (torch.tanh(u_t) + 1.0), min=1e-6, max=1.0 - 1e-6)
+            angle_norm_raw = torch.tanh(u_a)
+            torque_pos_raw = torch.clamp(0.5 * (torch.tanh(u_t) + 1.0), min=1e-6, max=1.0 - 1e-6)
+            stop_flags_raw = stop_flags
 
             # Marginal/conditional gate: ongoing ankles keep their control unless it became < threshold
             angle_norm, torque_pos, stop_flags = self._apply_root_gate(
-                params_targ, angle_norm, torque_pos, stop_flags, action_mask, n_l, n_j, device, dtype
+                params_targ,
+                angle_norm_raw,
+                torque_pos_raw,
+                stop_flags_raw,
+                action_mask,
+                n_l,
+                n_j,
+                device,
+                dtype,
             )
 
-            # Policy-informed PUCT priors from the joint whole-body density
-            ell_t, _ = self._whole_body_ell(params_targ, angle_norm, torque_pos, ankle_w)
-            lp_targ = torch.logsumexp(
-                F.log_softmax(params_targ.peak_logits, dim=-1).unsqueeze(1) + ell_t.sum(dim=-1), dim=-1
-            )  # (B, K)
+            # Policy-informed PUCT priors:
+            # - At T=1 without mode commitment, samples are already drawn from pi_targ,
+            #   so use uniform priors (avoiding double-counting pi_targ).
+            # - Otherwise, compute importance weights pi_targ(c) / pi_prop(c) on the
+            #   pre-gate samples (including stop logits on active ankles).
             if abs(temperature - 1.0) < 1e-6 and not commit_active:
-                prior_weights = F.softmax(torch.clamp(0.5 * lp_targ / norm, -10.0, 10.0), dim=-1)
+                n_cand = angle_norm.shape[1]
+                prior_weights = torch.full(
+                    (bsz, n_cand),
+                    1.0 / float(max(1, n_cand)),
+                    device=device,
+                    dtype=dtype,
+                )
             else:
-                ell_p, _ = self._whole_body_ell(params_prop, angle_norm, torque_pos, ankle_w)
-                lp_prop = torch.logsumexp(
-                    torch.log(probs.clamp_min(1e-8)).unsqueeze(1) + ell_p.sum(dim=-1), dim=-1
+                w_m = ankle_w.unsqueeze(1).view(bsz, 1, n_l, n_j)
+                ell_t, _ = self._whole_body_ell(
+                    params_targ, angle_norm_raw, torque_pos_raw, ankle_w
+                )
+                lp_stop_t = (
+                    -F.binary_cross_entropy_with_logits(
+                        params_targ.stop_logits.unsqueeze(1).expand_as(stop_flags_raw),
+                        stop_flags_raw,
+                        reduction="none",
+                    )
+                    * w_m
+                ).sum(dim=(-2, -1))
+                lp_targ = (
+                    torch.logsumexp(
+                        F.log_softmax(params_targ.peak_logits, dim=-1).unsqueeze(1)
+                        + ell_t.sum(dim=-1),
+                        dim=-1,
+                    )
+                    + lp_stop_t
+                )
+                ell_p, _ = self._whole_body_ell(
+                    params_prop, angle_norm_raw, torque_pos_raw, ankle_w
+                )
+                lp_stop_p = (
+                    -F.binary_cross_entropy_with_logits(
+                        params_prop.stop_logits.unsqueeze(1).expand_as(stop_flags_raw),
+                        stop_flags_raw,
+                        reduction="none",
+                    )
+                    * w_m
+                ).sum(dim=(-2, -1))
+                lp_prop = (
+                    torch.logsumexp(
+                        torch.log(probs.clamp_min(1e-8)).unsqueeze(1)
+                        + ell_p.sum(dim=-1),
+                        dim=-1,
+                    )
+                    + lp_stop_p
                 )
                 prior_weights = F.softmax(
-                    torch.clamp((lp_targ - lp_prop) / norm, -15.0, 15.0), dim=-1
+                    torch.clamp(lp_targ - lp_prop, -10.0, 10.0), dim=-1
                 )
 
         motor_torques = MorphologicalLimbHead.compute_motor_torques(
@@ -2881,13 +2929,19 @@ class SupportCriticHead(nn.Module):
         two_hot.scatter_add_(-1, high_idx.unsqueeze(-1), upper_weight.unsqueeze(-1))
         return two_hot
 
-    def compute_loss(self, z_t: torch.Tensor, target_values: torch.Tensor) -> torch.Tensor:
-        """Computes categorical cross-entropy or MSE loss against target_values."""
+    def compute_loss_per_sample(
+        self, z_t: torch.Tensor, target_values: torch.Tensor
+    ) -> torch.Tensor:
+        """Computes per-sample categorical cross-entropy or squared-error loss."""
         if not self.use_categorical:
             pred = self.forward(z_t).view_as(target_values)
-            return F.mse_loss(pred, target_values)
+            return (pred - target_values).pow(2)
 
         logits = self.forward_logits(z_t)
         target_dist = self.scalar_to_two_hot(target_values)
         log_probs = F.log_softmax(logits, dim=-1)
-        return -torch.sum(target_dist * log_probs, dim=-1).mean()
+        return -torch.sum(target_dist * log_probs, dim=-1)
+
+    def compute_loss(self, z_t: torch.Tensor, target_values: torch.Tensor) -> torch.Tensor:
+        """Computes categorical cross-entropy or MSE loss against target_values."""
+        return self.compute_loss_per_sample(z_t, target_values).mean()

@@ -131,6 +131,14 @@ class ModelRepresentationTrainer(nn.Module):
             nn.Linear(latent_dim // 2, 1),
         )
 
+        # Termination probability head d_psi(z_t, a_t) predicting P(terminated | z_t, a_t)
+        self.done_head = nn.Sequential(
+            nn.Linear(latent_dim, latent_dim // 2),
+            nn.SiLU(),
+            nn.Linear(latent_dim // 2, 1),
+        )
+        nn.init.constant_(self.done_head[-1].bias, -4.0)
+
         self.consistency_head = SimSiamConsistencyHead(
             latent_dim=latent_dim,
             proj_dim=proj_dim,
@@ -179,10 +187,10 @@ class ModelRepresentationTrainer(nn.Module):
             return torch.cat([action, pad], dim=-1)
         return action[..., : self.action_dim]
 
-    def forward(
+    def _forward_core(
         self, z_t: torch.Tensor, a_t: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Predicts next penultimate representation z_hat_{t+1} in [0, 1]^d and reward r_hat_t."""
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
+        """Runs FiLM residual dynamics predicting (z_next, r_hat, done_logit, squeeze_out)."""
         squeeze_out = False
         if z_t.dim() == 1:
             z_t = z_t.unsqueeze(0)
@@ -202,10 +210,27 @@ class ModelRepresentationTrainer(nn.Module):
 
         z_next = min_max_normalize(self.out_ln(h), eps=1e-6)
         r_hat = self.reward_head(h)
+        done_logit = self.done_head(h)
+        return z_next, r_hat, done_logit, squeeze_out
 
+    def forward(
+        self, z_t: torch.Tensor, a_t: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Predicts next penultimate representation z_hat_{t+1} in [0, 1]^d and reward r_hat_t."""
+        z_next, r_hat, _, squeeze_out = self._forward_core(z_t, a_t)
         if squeeze_out:
             return z_next.squeeze(0), r_hat.squeeze(0)
         return z_next, r_hat
+
+    def forward_with_done(
+        self, z_t: torch.Tensor, a_t: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Predicts (z_hat_{t+1}, r_hat_t, done_prob_t) with sigmoid termination probability."""
+        z_next, r_hat, done_logit, squeeze_out = self._forward_core(z_t, a_t)
+        done_prob = torch.sigmoid(done_logit)
+        if squeeze_out:
+            return z_next.squeeze(0), r_hat.squeeze(0), done_prob.squeeze(0)
+        return z_next, r_hat, done_prob
 
     def compute_unrolled_loss(
         self,
@@ -243,6 +268,10 @@ class ModelRepresentationTrainer(nn.Module):
         unroll_valid_mask: Optional[torch.Tensor] = None,
         torque_mu_floor: float = -1.2,
         lambda_torque_floor: float = 0.0,
+        hist_limb_kinematics_0: Optional[torch.Tensor] = None,
+        step_valid_mask: Optional[torch.Tensor] = None,
+        done_seq: Optional[torch.Tensor] = None,
+        lambda_done: float = 0.5,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """Computes K-step unrolled total loss with SimSiam representation consistency.
 
@@ -267,7 +296,10 @@ class ModelRepresentationTrainer(nn.Module):
             kin_0 = limb_kinematics
         z_hat = backbone(obs_seq[:, 0], context=context, history=hist_0, limb_kinematics=kin_0)
         prev_cum_0 = backbone.compute_prev_cumulative(
-            context, hist_0, alpha=self.latent_ema_decay
+            context,
+            hist_0,
+            alpha=self.latent_ema_decay,
+            hist_limb_kinematics=hist_limb_kinematics_0,
         )
         cum_hat = combine_cumulative_rep(z_hat, prev_cum_0, alpha=self.latent_ema_decay)
 
@@ -328,12 +360,13 @@ class ModelRepresentationTrainer(nn.Module):
             active_dims = float(actor_head.action_dim)
         loss_r = torch.tensor(0.0, device=obs_seq.device, dtype=obs_seq.dtype)
         loss_rep = torch.tensor(0.0, device=obs_seq.device, dtype=obs_seq.dtype)
+        loss_done = torch.tensor(0.0, device=obs_seq.device, dtype=obs_seq.dtype)
         z_list = [z_hat]
         cum_list = [cum_hat]
 
         for k in range(1, unroll_k + 1):
             step_ctrl = control_seq[:, k - 1] if control_seq is not None else action_seq[:, k - 1]
-            z_hat, r_hat = self.forward(z_hat, step_ctrl)
+            z_hat, r_hat, done_logit_hat, _ = self._forward_core(z_hat, step_ctrl)
             # MuZero / EfficientZero 0.5 gradient scaling across unroll steps
             z_hat = 0.5 * z_hat + 0.5 * z_hat.detach()
             cum_hat = combine_cumulative_rep(z_hat, cum_hat, alpha=self.latent_ema_decay)
@@ -347,13 +380,25 @@ class ModelRepresentationTrainer(nn.Module):
             rew_k = F.smooth_l1_loss(
                 r_hat.squeeze(-1), reward_seq[:, k - 1], beta=1.0, reduction="none"
             )
+            if done_seq is not None:
+                done_k = F.binary_cross_entropy_with_logits(
+                    done_logit_hat.squeeze(-1),
+                    done_seq[:, k - 1].to(dtype=done_logit_hat.dtype),
+                    reduction="none",
+                )
+            else:
+                done_k = None
             if unroll_valid_mask is not None:
                 w_k = unroll_valid_mask[:, k - 1].to(dtype=rep_k.dtype)
                 loss_rep = loss_rep + (rep_k * w_k).sum()
                 loss_r = loss_r + (rew_k * w_k).sum()
+                if done_k is not None:
+                    loss_done = loss_done + (done_k * w_k).sum()
             else:
                 loss_rep = loss_rep + rep_k.mean()
                 loss_r = loss_r + rew_k.mean()
+                if done_k is not None:
+                    loss_done = loss_done + done_k.mean()
 
         n_steps = unroll_k + 1
         z_seq = torch.stack(z_list, dim=1)  # (B, K+1, D)
@@ -361,7 +406,17 @@ class ModelRepresentationTrainer(nn.Module):
         cum_seq = torch.stack(cum_list, dim=1)  # (B, K+1, D)
         cum_flat = cum_seq.reshape(bsz * n_steps, -1)
         target_v_flat = target_value_seq[:, :n_steps].reshape(bsz * n_steps)
-        loss_v = critic_head.compute_loss(cum_flat, target_v_flat) * float(n_steps)
+        if step_valid_mask is not None:
+            sv_mask = step_valid_mask[:, :n_steps].to(dtype=obs_seq.dtype)
+            sv_denom = sv_mask.sum().clamp_min(1.0)
+            loss_v_per = critic_head.compute_loss_per_sample(cum_flat, target_v_flat).view(
+                bsz, n_steps
+            )
+            loss_v = (loss_v_per * sv_mask).sum() / sv_denom
+        else:
+            sv_mask = None
+            sv_denom = None
+            loss_v = critic_head.compute_loss(cum_flat, target_v_flat) * float(n_steps)
 
         if limb_kinematics is None:
             kin_flat = None
@@ -494,9 +549,13 @@ class ModelRepresentationTrainer(nn.Module):
                         ctrl_cand = jcmd_flat[off_idx].reshape(
                             m_off * k_act_cand, jcmd_flat.size(2), jcmd_flat.size(3), 3
                         )
-                        z_next_pred, r_pred = self.forward(z_off_exp, ctrl_cand)
+                        z_next_pred, r_pred, done_pred = self.forward_with_done(
+                            z_off_exp, ctrl_cand
+                        )
                     else:
-                        z_next_pred, r_pred = self.forward(z_off_exp, a_cand_flat)
+                        z_next_pred, r_pred, done_pred = self.forward_with_done(
+                            z_off_exp, a_cand_flat
+                        )
                     cum_next_pred = combine_cumulative_rep(
                         z_next_pred, cum_off_exp, alpha=self.latent_ema_decay
                     )
@@ -512,14 +571,17 @@ class ModelRepresentationTrainer(nn.Module):
                         ) / float(self.critic_horizon_steps)
                     else:
                         stage_disc = float(gamma) ** self.mcts_step_horizon
+                    cont_mask = 1.0 - done_pred.squeeze(-1)
+                    # Evaluate all candidates (including slot 0) on the same model basis
+                    # so systematic reward/value bias affects all candidates symmetrically.
+                    # Softmax is shift-invariant, so centering by q_cand.mean() avoids a
+                    # redundant critic(cum_off) forward pass.
                     q_cand = (
-                        r_pred.squeeze(-1) + float(stage_disc) * v_next_pred
+                        r_pred.squeeze(-1) + cont_mask * float(stage_disc) * v_next_pred
                     ).view(m_off, k_act_cand)
-                    # Anchor slot 0 (executed behavior action) with empirical n-step TD target G_t
-                    q_cand[:, 0] = 0.5 * target_v_flat[off_idx] + 0.5 * q_cand[:, 0]
-                    v_base = eval_critic(cum_off).squeeze(-1).unsqueeze(-1)
+                    q_mean = q_cand.mean(dim=-1, keepdim=True)
                     q_std = q_cand.std(dim=-1, keepdim=True).clamp_min(0.1)
-                    adv_norm = (q_cand - v_base) / q_std
+                    adv_norm = (q_cand - q_mean) / q_std
                     w_off = F.softmax(float(q_advantage_weight) * adv_norm, dim=-1)
 
                     samples_flat = samples_flat.clone()
@@ -542,13 +604,12 @@ class ModelRepresentationTrainer(nn.Module):
         if marg_reg is not None:
             actor_head._last_marginal_reg = None
         log_probs_seq = log_probs_flat.view(bsz, n_steps, -1)
-        loss_p = (
-            -torch.sum(weights_seq * log_probs_seq, dim=-1) / active_dims
-        ).mean(dim=0).sum()
-
-        # Normalize over unroll horizon
-        loss_v = loss_v / float(k_plus_1)
-        loss_p = loss_p / float(k_plus_1)
+        loss_p_per = -torch.sum(weights_seq * log_probs_seq, dim=-1) / active_dims
+        if sv_mask is not None and sv_denom is not None:
+            loss_p = (loss_p_per * sv_mask).sum() / sv_denom
+        else:
+            loss_p = loss_p_per.mean(dim=0).sum() / float(k_plus_1)
+            loss_v = loss_v / float(k_plus_1)
         if unroll_k > 0:
             if unroll_valid_mask is not None:
                 denom_valid = unroll_valid_mask[:, :unroll_k].sum().clamp_min(1.0).to(
@@ -556,9 +617,13 @@ class ModelRepresentationTrainer(nn.Module):
                 )
                 loss_r = loss_r / denom_valid
                 loss_rep = loss_rep / denom_valid
+                if done_seq is not None:
+                    loss_done = loss_done / denom_valid
             else:
                 loss_r = loss_r / float(unroll_k)
                 loss_rep = loss_rep / float(unroll_k)
+                if done_seq is not None:
+                    loss_done = loss_done / float(unroll_k)
 
         # L2 weight regularization
         reg_loss = torch.tensor(0.0, device=obs_seq.device, dtype=obs_seq.dtype)
@@ -664,11 +729,13 @@ class ModelRepresentationTrainer(nn.Module):
         std_ceil_penalty = F.relu(mean_policy_std - std_ceil).pow(2).mean() * 5.0
         loss_ent = std_floor_bonus - std_ceil_penalty
 
+        eff_lambda_done = float(lambda_done) if done_seq is not None else 0.0
         total_loss = (
             lambda_v * loss_v
             + lambda_p * loss_p
             + lambda_r * loss_r
             + lambda_rep * loss_rep
+            + eff_lambda_done * loss_done
             - lambda_ent * loss_ent
             + loss_peak_ent
             + loss_peak_sep
@@ -682,6 +749,7 @@ class ModelRepresentationTrainer(nn.Module):
             "loss_p": float(loss_p.detach().item()),
             "loss_r": float(loss_r.detach().item()),
             "loss_rep": float(loss_rep.detach().item()),
+            "loss_done": float(loss_done.detach().item()),
             "loss_peak_ent": float(loss_peak_ent.detach().item()),
             "loss_peak_sep": float(loss_peak_sep.detach().item()),
             "loss_torque_floor": float(loss_torque_floor.detach().item()),

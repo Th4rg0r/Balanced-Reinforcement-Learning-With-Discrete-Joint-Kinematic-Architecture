@@ -94,11 +94,13 @@ def encode_limb_kinematics(kinematics: torch.Tensor) -> torch.Tensor:
 
 
 def min_max_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    """Row-wise Min-Max normalization mapping activations strictly into [0, 1]^d."""
-    x_min = x.min(dim=-1, keepdim=True)[0]
-    x_max = x.max(dim=-1, keepdim=True)[0]
-    normed = (x - x_min) / (x_max - x_min + eps)
-    return torch.clamp(normed, 0.0, 1.0)
+    """Smooth differentiable normalization mapping activations strictly into (0, 1)^d.
+
+    Uses sigmoid(LayerNorm(x)) to avoid argmin/argmax gradient discontinuities and
+    single-coordinate outlier sensitivity while preserving bounded [0, 1]^d latents.
+    """
+    normed = F.layer_norm(x, (x.shape[-1],), eps=eps)
+    return torch.sigmoid(normed)
 
 
 def combine_cumulative_rep(
@@ -107,10 +109,14 @@ def combine_cumulative_rep(
     alpha: float = 0.4,
     assume_nonzero: bool = False,
 ) -> torch.Tensor:
-    """Combines cur_rep and prev_cum_rep on demand: min_max_normalize(cur_rep + alpha * prev_cum_rep)."""
+    """Combines cur_rep and prev_cum_rep via convex EMA: (1 - alpha) * cur_rep + alpha * prev_cum_rep.
+
+    Preserves [0, 1]^d bounds and makes any vector an exact fixed point of blending with itself.
+    """
     if prev_cum_rep is None or alpha <= 0.0:
         return cur_rep
-    combined = min_max_normalize(cur_rep + float(alpha) * prev_cum_rep, eps=1e-6)
+    a = min(1.0, max(0.0, float(alpha)))
+    combined = (1.0 - a) * cur_rep + a * prev_cum_rep
     if assume_nonzero:
         return combined
     has_prev = prev_cum_rep.abs().sum(dim=-1, keepdim=True) > 0
@@ -421,7 +427,7 @@ class SelfAttentionBackbone(nn.Module):
         for h in range(hist_len):
             slot_valid = valid[:, h : h + 1]
             z_h = z_hist[:, h, :]
-            blended = min_max_normalize(z_h + float(alpha) * cum, eps=1e-6)
+            blended = combine_cumulative_rep(z_h, cum, alpha=alpha, assume_nonzero=True)
             next_cum = torch.where(has_any, blended, z_h)
             cum = torch.where(slot_valid, next_cum, cum)
             has_any = has_any | slot_valid

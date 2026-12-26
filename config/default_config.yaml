@@ -22,8 +22,8 @@ la_mcts:
   critic_horizon_steps: 80
   log_std_bounds: [-2.0, -0.15]
   use_categorical_critic: true
-  support_min: -45
-  support_max: 150
+  support_min: -15
+  support_max: 35
   num_bins: 241
   gamma: 0.99
   td_steps: 5

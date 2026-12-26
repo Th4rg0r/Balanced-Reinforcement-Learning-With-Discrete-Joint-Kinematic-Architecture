@@ -36,8 +36,8 @@ class LAMCTSConfig:
     critic_horizon_steps: int = 80
     log_std_bounds: Tuple[float, float] = (-2.0, -0.15)
     use_categorical_critic: bool = True
-    support_min: int = -45
-    support_max: int = 150
+    support_min: int = -15
+    support_max: int = 35
     num_bins: int = 241
     gamma: float = 0.99
     td_steps: int = 5

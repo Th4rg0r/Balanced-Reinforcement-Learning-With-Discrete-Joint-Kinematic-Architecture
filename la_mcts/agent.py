@@ -76,6 +76,47 @@ def build_step_history(
     return hist.reshape(-1)
 
 
+def build_step_hist_limb_kinematics(
+    traj: EpisodeTrajectory,
+    step: int,
+    history_len: int,
+) -> Optional[np.ndarray]:
+    """Builds a (history_len, max_limbs, kin_dim) array aligned to build_step_history slots.
+
+    Returns None if no valid 2D limb_kinematics exist in the history window.
+    """
+    slots: List[Optional[np.ndarray]] = []
+    max_limbs = 0
+    kin_dim: Optional[int] = None
+    for t in range(step - history_len, step):
+        if 0 <= t < len(traj):
+            sk = (
+                traj.limb_kinematics_seq[t]
+                if t < len(traj.limb_kinematics_seq)
+                else traj.limb_kinematics
+            )
+            if sk is None:
+                sk = traj.limb_kinematics
+            if sk is not None:
+                arr = np.asarray(sk, dtype=np.float32)
+                if arr.ndim == 2 and arr.shape[0] > 0:
+                    if kin_dim is None:
+                        kin_dim = int(arr.shape[1])
+                    if int(arr.shape[1]) == kin_dim:
+                        max_limbs = max(max_limbs, int(arr.shape[0]))
+                        slots.append(arr)
+                        continue
+        slots.append(None)
+
+    if kin_dim is None or max_limbs == 0:
+        return None
+    out = np.zeros((history_len, max_limbs, kin_dim), dtype=np.float32)
+    for idx, arr in enumerate(slots):
+        if arr is not None:
+            out[idx, : arr.shape[0], :] = arr
+    return out
+
+
 class TrajectoryReplayBuffer:
     """Prioritized Trajectory Replay Buffer supporting K-step unrolls and MuZero Reanalyze."""
 
@@ -1733,8 +1774,16 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
                     obs_t, context=ctx_t, history=hist_t, limb_kinematics=kin_t
                 ).squeeze(0)
                 ema_decay = float(getattr(self.cfg, "latent_ema_decay", 0.4))
+                hist_kin_arr = build_step_hist_limb_kinematics(
+                    traj, step, self.cfg.history_len
+                )
+                hist_kin_t = (
+                    torch.as_tensor(hist_kin_arr, dtype=torch.float32, device=self.device)
+                    if hist_kin_arr is not None
+                    else None
+                )
                 prev_cum_t = self.backbone.compute_prev_cumulative(
-                    ctx_t, hist_t, alpha=ema_decay
+                    ctx_t, hist_t, alpha=ema_decay, hist_limb_kinematics=hist_kin_t
                 )
                 prev_cum_root = prev_cum_t.squeeze(0) if prev_cum_t is not None else None
                 if self.actor_head.joint_ready_mode:
@@ -1986,6 +2035,52 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
         )
 
         target_val_seq = self._compute_target_td_values(refs)
+        unroll_k = int(self.cfg.unroll_steps)
+        stride_h = max(1, int(getattr(self.cfg, "mcts_step_horizon", 6)))
+        step_valid_np = np.zeros((len(refs), unroll_k + 1), dtype=np.float32)
+        done_seq_np = np.zeros((len(refs), unroll_k), dtype=np.float32)
+        hk_list: List[Optional[np.ndarray]] = []
+        hk_max_limbs = 0
+        hk_dim: Optional[int] = None
+        for b_i, (traj_i, start_i) in enumerate(refs):
+            t_len = len(traj_i)
+            for k_i in range(unroll_k + 1):
+                raw_s = start_i + k_i * stride_h
+                step_valid_np[b_i, k_i] = 1.0 if raw_s < t_len else 0.0
+                if k_i < unroll_k and raw_s < t_len and traj_i.terminated:
+                    if raw_s + stride_h >= t_len:
+                        done_seq_np[b_i, k_i] = 1.0
+            hk = build_step_hist_limb_kinematics(traj_i, start_i, self.cfg.history_len)
+            if hk is not None:
+                if hk_dim is None:
+                    hk_dim = int(hk.shape[2])
+                if int(hk.shape[2]) == hk_dim:
+                    hk_max_limbs = max(hk_max_limbs, int(hk.shape[1]))
+                    hk_list.append(hk)
+                else:
+                    hk_list.append(None)
+            else:
+                hk_list.append(None)
+
+        step_valid_mask_t = torch.as_tensor(
+            step_valid_np, dtype=torch.float32, device=self.device
+        )
+        done_seq_t = torch.as_tensor(
+            done_seq_np, dtype=torch.float32, device=self.device
+        )
+        hist_kin_0_t: Optional[torch.Tensor] = None
+        if hk_dim is not None and hk_max_limbs > 0:
+            hk_batch = np.zeros(
+                (len(refs), self.cfg.history_len, hk_max_limbs, hk_dim),
+                dtype=np.float32,
+            )
+            for b_i, hk in enumerate(hk_list):
+                if hk is not None:
+                    hk_batch[b_i, :, : hk.shape[1], :] = hk
+            hist_kin_0_t = torch.as_tensor(
+                hk_batch, dtype=torch.float32, device=self.device
+            )
+
         warmup_scale = self.get_critic_warmup_scale()
         eff_lambda_p = float(self.cfg.lambda_p) * warmup_scale
         eff_lambda_peak_ent = self.get_current_lambda_peak_ent()
@@ -2034,6 +2129,9 @@ class LatentActionMCTSAgent(AbstractBRLSolverAgent):
             unroll_valid_mask=valid_mask_batch,
             torque_mu_floor=eff_torque_mu_floor,
             lambda_torque_floor=eff_lambda_torque_floor,
+            hist_limb_kinematics_0=hist_kin_0_t,
+            step_valid_mask=step_valid_mask_t,
+            done_seq=done_seq_t,
         )
         total_loss.backward()
         torch.nn.utils.clip_grad_norm_(
