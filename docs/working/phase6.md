@@ -25,7 +25,7 @@
 
 | Run ID | Status | Mode | Seeds | Episodes (min–max) | Env Steps (min–max) | Time Range (JSONL `ts`) | Best Score (med / max) | Videos (`.json`) | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `26_12_20` | **Active** (updating) | Arena, fresh | 42–47 (6) | 271–272 | 202,381 – 234,374 | `2026-12-26 20:01` → `2026-12-28 14:36` | 1050.4 / 1143.7 | 120 | Post-`c0a6a20` run; **velocity accelerating** (`xv_med +0.1000 → +0.1241`, `max +0.3363`); 100% warmup (`1,630/1,630`, `budget=[110.0]`); 4/6 seeds now have `r_ref > 0`; `668/668` disciple mirrors; 0 non-finite, 0 log warnings/errors |
+| `26_12_20` | **Active** (updating) | Arena, fresh | 42–47 (6) | 368–369 | 291,985 – 317,621 | `2026-12-26 20:01` → `2026-12-29 06:47` | 1118.0 / 1331.0 | 168 | Post-`c0a6a20` run; post-warmup breakout: **`ep 346–360`** `xv_med +0.2506`, `p90 +0.4126`, first sustained `>=0.50 m/s` (`s47 ep 352 +0.5466 m/s`); `>=0.40/0.50` hit ~54k / ~85k steps earlier than `20_12_10`; `Eval @ Ep 350` med `1118.0` / mean `1144.5` / max `1331.0` (`4/6` NEW BEST); `959/959` disciple mirrors; 0 non-finite, 0 log warnings/errors |
 | `26_12_09` | Stopped / Past | Arena, fresh | 42–47 (6) | 119–120 | 38,716 – 68,138 | `2026-12-26 08:22` → `19:50` | 1004.3 / 1042.0 | 48 | Pre-`c0a6a20` run (stopped at `19:56:34`); all 6 seeds completed `Eval @ Ep 100` |
 | `25_12_12` | Stopped / Past | Arena, resumed (6/6) | 42–47 (6) | 147–148 | 76,630 – 112,348 | `2026-12-25 12:20` → `2026-12-26 08:20` | 1007.0 / 1043.8 | 48 | Has `watch_and_restart.log` / `.err.log` |
 | `20_12_10` | Stopped / Past | Arena, resumed (6/6) | 42–47 (6) | 794 | 649,426 – 683,839 | `2026-12-20 09:29` → `2026-12-25 12:07` | 1596.4 / 1670.9 | 360 | Strongest balanced survival + return + `r_ref` |
@@ -42,25 +42,25 @@
 
 | Run ID | Eps | Env Steps (max) | Tail-20 Return | Tail-20 Dist (m) | Tail-20 `x_velocity` (m/s) | Tail-20 `ep_steps` | Tail-20 `loss_total` | `last_ema_wr` (min / med / max) | `last_r_ref` (min / med / max) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `26_12_20` *(active, ep 271–272)* | 271–272 | 234,374 | 937.4 *(act)* | 5.88 *(act)* | 0.172 *(act)* | 890.2 *(act)* | 3.83 *(act)* | 0.364 / 0.385 / 0.580 | -0.04 / 46.4 / 125.4 |
+| `26_12_20` *(active, ep 368–369)* | 368–369 | 317,621 | — *(act)* | — *(act)* | 0.219 *(280–320k med)* | 81.8% 1k *(act)* | 3.88 *(act)* | 0.408 / 0.522 / 0.598 | 1021.9 / 1105.8 / 1137.3 |
 | `26_12_09` *(stopped)* | 119–120 | 68,138 | 902.1 | 0.60 | 0.025 | 922.2 | 5.59 | 0.021 / 0.074 / 0.114 | -0.6 / -0.2 / -0.0 |
 | `25_12_12` | 147–148 | 112,348 | 952.4 | 2.35 | 0.059 | 937.4 | 3.12 | 0.004 / 0.041 / 0.083 | 4.5 / 14.2 / 149.4 |
 | `20_12_10` | 794 | 683,839 | 1370.2 | 29.97 | 0.749 | 819.5 | 2.91 | 0.364 / 0.493 / 0.525 | 1579.1 / 1670.6 / 1731.3 |
 | `10_12_10` | 4,391–4,392 | 2,130,582 | 520.5 | 14.59 | 1.059 | 283.9 | 3.89 | 0.000 / 0.008 / 0.028 | 0.0 / 0.0 / 0.0 |
 | `10_12_10_original` | 360–361 | 321,477 | 896.2 | 7.24 | 0.202 | 840.3 | 3.67 | 0.336 / 0.467 / 0.512 | 123.5 / 288.0 / 762.8 |
 
-### Per-Seed Breakdown (`26_12_20` — Active Run Snapshot, `2026-12-28 13:36 UTC`)
+### Per-Seed Breakdown (`26_12_20` — Active Run Snapshot, `2026-12-29 05:53 UTC`)
 
-| Seed | Episodes | Env Steps | `best_composite_score` | `last_ema_wr` | `last_r_ref` | `updated_at` |
+| Seed | Episodes | Env Steps | `best_composite_score` | `last_ema_wr` | `last_r_ref` | Latest **actor** `budget` (ep) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 42 | 272 | 234,374 | `1030.7` | 0.3710 | 0.00 | `2026-12-28T13:36:24Z` |
-| 43 | 272 | 219,256 | `1014.4` | 0.5803 | 125.37 | `2026-12-28T13:36:59Z` |
-| 44 | 271 | 220,117 | `1070.1` | 0.3766 | 44.83 | `2026-12-28T13:36:11Z` |
-| 45 | 271 | 202,381 | `1024.2` | 0.3640 | -0.04 | `2026-12-28T13:36:11Z` |
-| 46 | 272 | 210,678 | `1143.7` | 0.3940 | 47.90 | `2026-12-28T13:36:59Z` |
-| 47 | 272 | 219,245 | `1116.3` | 0.4893 | 89.64 | `2026-12-28T13:36:24Z` |
+| 42 | 369 | 317,621 | `1129.7` | 0.5101 | 1021.93 | `724.90` (ep 369) |
+| 43 | 369 | 307,317 | `1118.1` | 0.4083 | 1134.26 | `184.80` (ep 368) |
+| 44 | 369 | 307,909 | `1070.1` | 0.5368 | 1087.27 | `669.36` (ep 369) |
+| 45 | 368 | 291,985 | `1030.5` | 0.4745 | 1064.23 | `552.34` (ep 367) |
+| 46 | 368 | 293,653 | `1224.2` | 0.5336 | 1124.41 | `689.74` (ep 367) |
+| 47 | 369 | 310,812 | `1331.0` | 0.5984 | 1137.28 | `782.11` (ep 368) |
 
-*(Prior `26_12_20` snapshot at ep 233 superseded; `env_steps` at ep 271–272 span `202,381–234,374`. All-rows tail-20: ret `898.8`, dist `6.31`, xv mean `0.203` / med `0.150`, steps `847.3`, loss `3.87`.)*
+*(Prior `26_12_20` snapshots at ep 233, ep 271–272, ep 284–285, ep 299–300, and ep 311–312 superseded. Note: always read `budget` from `role == "actor"` rows, as `role == "disciple"` rows mirror the partner actor's budget.)*
 
 *(Prior active-run snapshot for `26_12_09` at ep 99–100 superseded; final stopped state: ep 119–120, `38,716–68,138` env steps, `best_composite_score` med `1004.3` / max `1042.0`.)*
 
@@ -397,6 +397,154 @@ Append new entries here after each experiment or code/config change (never overw
   - `26_12_20` will exit warmup at `ep 301` — much earlier/slower than `20_12_10` (`ep 601`, `~0.61 m/s`). Monitor `ep 301–350` closely.
   - `10_12_10_original` still leads at `200k–235k` (`+0.1679`), confounded by `budget=[90.0]` vs `[110.0]`.
 
+### 2026-12-28 — Active Run `26_12_20` Recent Progress Check (`ep 272–285`, `/phase-6-boost`)
+- **Target Run**: `26_12_20` (active, post-`c0a6a20`, seeds 42–47, ep `284–285`, `215,908–244,807` env steps/seed, **still 100% warmup** `1,706/1,706` with `budget=[110.0]` and `brl.warmup_episodes=300`; `actor=1,000`, `disciple=706` with `706/706` exact mirrors, `0` non-finite values, `0` log warning/error/NaN/Inf lines, `5.027 steps/s` active actor / `5.001` all, `120` video JSONs through `ep_00250`, `30` eval lines through `Eval @ Ep 250`).
+- **Baselines**: `20_12_10` (`budget=[110.0]`, `role == "actor"`) and `10_12_10_original` (`budget=[90.0]`, `role == "actor"`).
+- **Comparison Basis**: Within-run `role == "actor"` (`steps == 1000`) comparing `ep 251–271` vs `ep 272–284` (and `ep 272–285` drift), per-seed breakdown, and matched `200k–235k` / `200k–244k` env-step windows.
+- **Within-Run `26_12_20` Progression (`role == "actor"`, `steps == 1000`)**:
+  | Episode Bucket | `1k / n_act` (`1k%`) | `ret` med | `xv` min / Q1 | `xv` med | `xv` mean | `p90` / `max` | `>= 0.09` | `>= 0.15` | `>= 0.20` | `loss` med |
+  | :--- | ---: | ---: | :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: |
+  | `ep 251–271` | `50/63` (`79.4%`) | `1045.3` | `-0.0547 / +0.0591` | **`+0.1241`** | **`+0.1405`** | **`+0.2872 / +0.3363`** | **`64.0%`** | `42.0%` | **`26.0%`** | **`3.81`** |
+  | `ep 272–284` | `28/39` (`71.8%`) | **`1052.9`** | **`+0.0341 / +0.0747`** | `+0.1017` | `+0.1290` | `+0.2079 / +0.3146` | `57.1%` | **`42.9%`** | `10.7%` | `3.91` |
+  | `ep 272–285` *(+s42 drift)* | `29/40` (`72.5%`) | `1046.4` | `+0.0341 / +0.0734` | `+0.0934` | `+0.1262` | `+0.2052 / +0.3146` | `55.2%` | `41.4%` | `10.3%` | `3.91` |
+  - **Per-seed `xv_1k_med` (`ep 251–271 → ep 272+`, 3 up / 3 down)**: `s43: +0.1314 → +0.1999 (+0.0685)`, `s46: +0.1072 → +0.1888 (+0.0816, ep 277 +0.3146 m/s)`, `s45: +0.0624 → +0.0852 (+0.0227, 7/7 1k%)` vs `s42: +0.1129 → +0.0461 (-0.0668)`, `s44: +0.1527 → +0.1309 (-0.0218)`, `s47: +0.2788 → +0.1843 (-0.0945)`.
+  - **`r_ref` & `ema_win_rate` bifurcation**: `s43` (`r_ref: 125.4 → 271.3`, `wr: 0.580 → 0.618`) and `s47` (`r_ref: 89.6 → 207.3`, `wr: 0.489 → 0.563`) surged; `s46` flat (`47.9`), `s44` dipped (`44.8 → 38.1`, `wr: 0.377 → 0.312`), `s42` (`0.00`, `wr: 0.371 → 0.262`) and `s45` (`-0.04`, `wr: 0.364 → 0.357`) remain near zero.
+- **Cross-Run Matched Env-Step Windows (`role == "actor"`, `steps == 1000`)**:
+  | Window | Run ID | `1k / n_act` (`1k%`) | `ret` med | `xv` med | `xv` mean | `p90` | `>= 0.09` | `>= 0.15` | `>= 0.20` | `loss` med |
+  | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | `200k–235k` | `26_12_20` *(active)* | `72/96` (`75.0%`) | `1045.8` | **`+0.1302`** | **`+0.1418`** | **`+0.2782`** | **`61.1%`** | **`45.8%`** | **`20.8%`** | `3.86` |
+  | `200k–235k` | `20_12_10` | `102/113` (`90.3%`) | `1058.8` | `+0.1031` | `+0.1052` | `+0.1984` | `58.8%` | `26.5%` | `9.8%` | **`3.51`** |
+  | `200k–235k` | `10_12_10_original` | `93/118` (`78.8%`) | `1059.3` | `+0.1679` | `+0.1733` | `+0.3016` | `82.8%` | `58.1%` | `32.3%` | `3.95` |
+  | `200k–244k` | `26_12_20` *(active)* | `76/101` (`75.2%`) | `1044.3` | **`+0.1241`** | **`+0.1372`** | **`+0.2766`** | `57.9%` | **`43.4%`** | **`19.7%`** | `3.86` |
+  | `200k–244k` | `20_12_10` | `128/142` (`90.1%`) | `1063.1` | `+0.1072` | `+0.1114` | `+0.2096` | **`60.2%`** | `29.7%` | `14.8%` | **`3.51`** |
+  | `200k–244k` | `10_12_10_original` | `117/151` (`77.5%`) | `1054.1` | `+0.1609` | `+0.1699` | `+0.2906` | `83.8%` | `58.1%` | `30.8%` | `3.95` |
+- **Verdict**:
+  - **Within-run vs `ep 251–271`**: **`Neutral / Mixed`** (no new velocity breakout; `xv_med` dipped `+0.1241 → +0.1017` [`+0.0934` w/ `ep 285`], `>= 0.20` dropped `26.0% → 10.7%`, and `1k%` slipped `79.4% → 71.8%`; positives are higher `min`/`Q1`, `s43`/`s47` `r_ref` surge, and `s46 ep 277` `+0.3146 m/s`).
+  - **Vs `20_12_10` (`200k–235k` / `200k–244k`)**: **`Ahead on speed, Behind on survival & loss`** (`xv_med`, `>= 0.15`, `p90` remain clearly ahead; `1k%` is `~75%` vs `~90%` and `loss_med` is `3.86` vs `3.51`).
+  - **Vs `10_12_10_original`**: **`Behind on speed`**, confounded by `budget=[90.0]` vs `[110.0]`.
+- **Caveats / Confounders (independently verified by `research` subagent)**:
+  - **Small window (`ep 272–284`)**: only `39` actor rows (`28` at `1k` steps), no new eval/video checkpoint until `Eval @ Ep 300`.
+  - **Seed imbalance in `26_12_20` env-step windows**: `200k–244k` has `{42:26, 43:17, 44:19, 45:8, 46:13, 47:18}` (`s42` >3× `s45`, only `s42` past `231k`); baselines are evenly balanced (`18–23` in `200k–235k`, `23–28` in `200k–244k`).
+  - **Concentrated `r_ref` surge**: driven by just 2 seeds (`s43`, `s47`).
+  - **Warmup & short-episode spikes**: all checked rows are `is_warmup=True` (`ep 301` exit is imminent); all-actor `xv_med` (`+0.1559`) is inflated by `11/40` short episodes (`s42 ep 283`: `+0.5378 m/s`, `113` steps).
+  - **Active-run drift**: `s42` (`actor`, `xv=+0.0461`) and `s45` (`disciple` mirror) finished `ep 285` at `2026-12-28T15:27:04Z` during review (`200k–244k` unaffected since `244,807 > 244,000`).
+
+### 2026-12-28 — Active Run `26_12_20` Progress Check (`ep 285–300`, `Eval @ Ep 300` Partial)
+- **Target Run**: `26_12_20` (active, post-`c0a6a20`, seeds 42–47, ep `299–300`, `227,695–259,043` env steps/seed, **still 100% warmup** `1,796/1,796` with `budget=[110.0]` and `brl.warmup_episodes=300`; `actor=1,045`, `disciple=751` with `751/751` exact mirrors, `0` non-finite values, `0` log warning/error/NaN/Inf lines, `5.023 steps/s` active actor / `4.998` all, `122` video JSONs, `32` eval lines).
+- **Baselines**: `20_12_10` (`budget=[110.0]`, `role == "actor"`) and `10_12_10_original` (`budget=[90.0]`, `role == "actor"`).
+- **Comparison Basis**: Within-run `role == "actor"` (`steps == 1000`) comparing `ep 285+` vs `ep 272–284` and `ep 251–271`, matched `200k–250k` / `225k–259k` env-step windows, plus `Eval @ Ep 300` (`s42`/`s43` completed) and step-unmatched `ep 251–300` context.
+- **Within-Run `26_12_20` Progression (`role == "actor"`, `steps == 1000`)**:
+  | Episode Bucket | `1k / n_act` (`1k%`) | `ret` med | `xv` min / Q1 | `xv` med | `xv` mean | `p90` / `max` | `>= 0.09` | `>= 0.15` | `>= 0.20` | `loss` med |
+  | :--- | ---: | ---: | :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: |
+  | `ep 251–271` | `50/63` (`79.4%`) | `1045.3` | `-0.0547 / +0.0591` | **`+0.1241`** | **`+0.1405`** | **`+0.2872`** / `+0.3363` | `64.0%` | `42.0%` | **`26.0%`** | **`3.81`** |
+  | `ep 272–284` | `28/39` (`71.8%`) | **`1052.9`** | **`+0.0341 / +0.0747`** | `+0.1017` | `+0.1290` | `+0.2079` / `+0.3146` | `57.1%` | **`42.9%`** | `10.7%` | `3.91` |
+  | `ep 285+` | `40/46` (**`87.0%`**) | `1052.8` | `+0.0154 / +0.0601` | `+0.1125` | `+0.1177` | `+0.1807` / **`+0.3935`** | **`65.0%`** | `30.0%` | `10.0%` | `3.93` |
+  - **Best sustained (`steps == 1000`, `ep >= 272`)**: `seed_43 ep 290` (**`+0.3935 m/s`**, `+19.67 m`, `ret=1267.0`), `seed_46 ep 277` (`+0.3146 m/s`, `+15.73 m`, `ret=1200.9`), `seed_43 ep 286` (`+0.2781 m/s`, `+13.91 m`, `ret=1163.1`).
+  - **Per-seed `xv_1k_med` (`ep 251–271 → ep 272–284 → ep 285+`)**: `s42: +0.1129 → +0.0515 → +0.0432`, `s43: +0.1314 → +0.1999 → +0.1771`, `s44: +0.1527 → +0.1309 → +0.1060`, `s45: +0.0624 → +0.0852 → +0.0905`, `s46: +0.1072 → +0.1888 → +0.1508`, `s47: +0.2788 → +0.1843 → +0.0989`.
+  - **`r_ref` & `ema_win_rate` progression (since `ep 284–285`)**: median `ema_win_rate` rose `0.399 → 0.528` (`s42: 0.2618 → 0.4125`, `s44: 0.3120 → 0.5268`, `s46: 0.4412 → 0.5301`, `s47: 0.5630 → 0.6653`, `s45: 0.3569 → 0.3807`, `s43: 0.6178 → 0.5397`); median `r_ref` rose `43.0 → 72.8` (`s43: 271.3 → 398.5`, `s47: 207.3 → 387.9`, `s46: 47.9 → 89.1`, `s44: 38.1 → 56.4`; `s42: 0.00`, `s45: -0.04`).
+- **`Eval @ Ep 300` (partial 2/6 seeds completed)**:
+  - `26_12_20` `seed_42`: **`+1044.34`** (`Std-Ant +997.1`, `OOD +1091.5`, **NEW BEST**, `259,043` steps) vs `20_12_10` `+1126.28` (`231,005` steps).
+  - `26_12_20` `seed_43`: **`+1118.06`** (`Std-Ant +1221.1`, `OOD +1015.0`, **NEW BEST**, `243,258` steps) vs `20_12_10` `+1052.29` (`224,713` steps).
+  - Video JSONs (`ep_00300`): only `2` rendered so far in `26_12_20` (`standard_ant`: `ret=1156.3, xv=+0.2731`; `spider_longleg`: `ret=1008.6, xv=+0.0665`) vs `24/24` in `20_12_10` (`standard_ant` med `1056.6/+0.1077`, `spider_longleg` med `1111.5/+0.1492`, `hexapod_6leg` med `1032.2/+0.0812`, `harsh_random` med `979.4/+0.0088`).
+- **Cross-Run Matched Env-Step Windows (`role == "actor"`, `steps == 1000`)**:
+  | Window | Run ID | `1k / n_act` (`1k%`) | `ret` med | `xv` med | `xv` mean | `p90` | `>= 0.09` | `>= 0.15` | `>= 0.20` | `loss` med |
+  | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | `200k–250k` | `26_12_20` *(active)* | `111/142` (`78.2%`) | `1049.1` | `+0.1150` | **`+0.1330`** | **`+0.2728`** | `61.3%` | **`39.6%`** | `17.1%` | `3.87` |
+  | `200k–250k` | `20_12_10` | `144/161` (**`89.4%`**) | **`1067.4`** | **`+0.1160`** | `+0.1208` | `+0.2318` | **`63.2%`** | `34.7%` | **`18.8%`** | **`3.51`** |
+  | `200k–250k` | `10_12_10_original` | `134/173` (`77.5%`) | `1054.0` | `+0.1607` | `+0.1694` | `+0.2907` | `84.3%` | `57.5%` | `31.3%` | `3.94` |
+  | `225k–259k` | `26_12_20` *(active, skew)* | `49/60` (`81.7%`) | `1045.2` | `+0.1007` | `+0.1164` | `+0.2148` | `55.1%` | `30.6%` | `14.3%` | `3.91` |
+  | `225k–259k` | `20_12_10` | `96/108` (**`88.9%`**) | **`1088.3`** | **`+0.1395`** | **`+0.1485`** | **`+0.2710`** | **`72.9%`** | **`45.8%`** | **`32.3%`** | **`3.52`** |
+  | `225k–259k` | `10_12_10_original` | `90/120` (`75.0%`) | `1047.3` | `+0.1594` | `+0.1646` | `+0.2659` | `85.6%` | `60.0%` | `28.9%` | `3.90` |
+  - *Context (step-unmatched `ep 251–300`)*: `26_12_20` `xv_med +0.1145` (`1k% 79.7%`, `>=0.15: 38.1%`) vs `20_12_10` `+0.1021` (`1k% 83.3%`, `>=0.15: 23.2%`).
+- **Verdict**:
+  - **Within-run progress**: **`Modest Improvement / Consolidating`** (survival rebounded `71.8% → 87.0%`, `r_ref` and `ema_win_rate` jumped across most seeds, `s42`/`s43` hit `Eval @ Ep 300` **NEW BEST**, and `s43 ep 290` set a new sustained speed peak `+0.3935 m/s`; however, median speed is consolidating around `~0.11 m/s` rather than breaking out further).
+  - **Vs `20_12_10` (env-step aligned)**: **`Neutral on 200k–250k speed, Behind on 225k–259k speed & survival/loss`** (`200k–250k` `xv_med` tied `+0.1150` vs `+0.1160`; `225k–259k` trails `+0.1007` vs `+0.1395` with heavy `s42` skew).
+  - **Vs `10_12_10_original`**: **`Behind on speed`**, confounded by `budget=[90.0]` vs `[110.0]`.
+- **Caveats / Confounders**:
+  - **Seed imbalance in `225k–259k`**: `26_12_20` has `{42:19, 43:11, 44:12, 45:3, 46:4, 47:11}` — dominated by `s42`, currently the slowest seed (`+0.0432 m/s` in `ep 285+`).
+  - **Step-budget mismatch at `Eval @ Ep 300`**: `26_12_20` `s42`/`s43` have `+28.0k` / `+18.5k` more env steps than `20_12_10` `s42`/`s43` at Ep 300.
+  - **Partial `Eval @ Ep 300`**: 4/6 seeds (`s44–s47`) are at ep 299 and pending eval/videos.
+  - **Imminent warmup exit (`ep 301`)**: All 6 seeds are still `is_warmup=True` (`budget=[110.0]`); expect transient turbulence as `Balancer`/`Tweaker` engage after `ep 300`.
+
+### 2026-12-28 — Active Run `26_12_20` Warmup-Exit & Full `Eval @ Ep 300` Check (`ep 301–312`)
+- **Target Run**: `26_12_20` (active, post-`c0a6a20`, seeds 42–47, ep `311–312`, `239,168–269,470` env steps/seed, `1,870` JSONL rows, `actor=1,082`, `disciple=788` with `788/788` exact mirrors, `0` non-finite values, `0` log warning/error/NaN/Inf lines, `5.015 steps/s` active actor / `4.990` all, `144` video JSONs, `36` eval lines). **All 6 seeds have now exited warmup** (`is_warmup=False` on `41` rows: `s42`/`s47` at `ep 301`, `s43` at `ep 304`, `s44` at `ep 307`, `s45`/`s46` at `ep 311`).
+- **Baselines**: `20_12_10` (`budget=[110.0]`, exited warmup at `ep 601`) and `10_12_10_original` (`budget=[90.0]`), strictly filtered to `role == "actor"`.
+- **Comparison Basis**: Within-run `ep 285–300` (pre-exit) vs `ep 301+` (post-exit), full `Eval @ Ep 300` + companion video JSONs (`n=6` seeds), matched `200k–269k` / `225k–269k` / `240k–269k` env-step windows, and event-time around warmup exit (`d = ep - exit_ep`).
+- **Within-Run `26_12_20` Progression (`role == "actor"`, `steps == 1000`)**:
+  | Episode Bucket | `1k / n_act` (`1k%`) | `ret` med | `xv` med | `xv` mean | `p90` / `max` | `>= 0.09` | `>= 0.15` | `>= 0.20` | `loss` med | `r_ref` med |
+  | :--- | ---: | ---: | ---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+  | `ep 251–271` | `50/63` (`79.4%`) | `1045.3` | `+0.1241` | `+0.1405` | `+0.2872 / +0.3363` | `64.0%` | `42.0%` | `26.0%` | `3.81` | `0.0` |
+  | `ep 272–284` | `28/39` (`71.8%`) | `1052.9` | `+0.1017` | `+0.1290` | `+0.2079 / +0.3146` | `57.1%` | `42.9%` | `10.7%` | `3.91` | `47.9` |
+  | `ep 285–300` | `42/48` (`87.5%`) | `1053.3` | `+0.1125` | `+0.1174` | `+0.1784 / +0.3935` | **`66.7%`** | `28.6%` | `9.5%` | `3.94` | `47.9` |
+  | **`ep 301+`** | `32/35` (**`91.4%`**) | **`1076.9`** | **`+0.1350`** | **`+0.1671`** | **`+0.3636 / +0.4627`** | `65.6%` | **`43.8%`** | **`34.4%`** | `3.92` | **`1031.3`** |
+  - **Best sustained (`steps == 1000`, `ep >= 285`)**: `s47 ep 308` (**`+0.4627 m/s`**, `+23.14 m`, `ret=1365.3`, `bud=158.1`), `s43 ep 301` (`+0.4079 m/s`, `+20.40 m`, `ret=1294.8`, `warm=True`), `s43 ep 303` (`+0.4071 m/s`), `s43 ep 290` (`+0.3935 m/s`), `s43 ep 310` (`+0.3698 m/s`, `bud=250.6`).
+  - **Per-seed `xv_1k_med` (`ep 285–300 → ep 301+`, 5/6 up)**: `s42: +0.0432 → +0.0710`, `s43: +0.1771 → +0.3258`, `s45: +0.0905 → +0.0961`, `s46: +0.1412 → +0.1666`, `s47: +0.1018 → +0.1738` (only `s44` dipped `+0.1060 → +0.0818`).
+  - **Post-exit BRL state**: `last_r_ref` jumped to `1031.3–1085.8` (med `1057.4`), `last_ema_wr` `0.387–0.642` (med `0.460`), and `budget` began rising (`s42`/`s47`: `184.5`, `s43`/`s46`: `139.0`, `s44`/`s45`: `110.0`).
+- **Full `Eval @ Ep 300` & Video Scenarios (`n=6` seeds each, all `steps_med=1000`)**:
+  - `26_12_20` scores: `s42: 1044.34`, `s43: 1118.06`, `s44: 1027.35`, `s45: 999.36`, `s46: 958.45`, `s47: 1109.46` (med **`1035.8`**, mean **`1042.8`**) vs `20_12_10` `[1126.28, 1052.29, 1018.79, 1033.37, 1076.91, 1098.34]` (med **`1064.6`**, mean **`1067.7`**).
+  - Video JSONs (`ep_00300`, `ret_med / xv_med`):
+    - `standard_ant`: `26_12_20` `1028.4 / +0.1201` vs `20_12_10` `1056.6 / +0.1077` *(faster, slightly lower ret)*
+    - `hexapod_6leg`: `26_12_20` **`1044.1 / +0.1594`** vs `20_12_10` `1032.2 / +0.0812`
+    - `spider_longleg`: `26_12_20` `1020.4 / +0.0837` vs `20_12_10` **`1111.5 / +0.1492`**
+    - `harsh_random`: `26_12_20` `949.4 / +0.0503` vs `20_12_10` **`979.4`** / `+0.0088` *(faster, slightly lower ret)*
+- **Cross-Run Matched Env-Step Windows (`role == "actor"`, `steps == 1000`)**:
+  | Window | Run ID | `1k / n_act` (`1k%`) | `ret` med | `xv` med | `xv` mean | `p90` / `max` | `>= 0.09` | `>= 0.15` | `>= 0.20` | `loss` med |
+  | :--- | :--- | ---: | ---: | ---: | ---: | :--- | ---: | ---: | ---: | ---: |
+  | `200k–269k` | `26_12_20` *(active)* | `150/184` (`81.5%`) | `1053.3` | `+0.1188` | **`+0.1381`** | **`+0.2786 / +0.4627`** | `62.0%` | `39.3%` | `20.0%` | `3.88` |
+  | `200k–269k` | `20_12_10` | `200/219` (**`91.3%`**) | **`1080.4`** | `+0.1263` | `+0.1340` | `+0.2561 / +0.3556` | `67.5%` | `40.5%` | `24.5%` | **`3.49`** |
+  | `200k–269k` | `10_12_10_orig` | `182/235` (`77.4%`) | `1054.0` | **`+0.1684`** | **`+0.1707`** | `+0.2888 / +0.3995` | **`84.6%`** | **`59.9%`** | **`33.0%`** | `3.91` |
+  | `240k–269k` | `26_12_20` *(active, skew)* | `42/46` (`91.3%`) | `1060.1` | `+0.1181` | `+0.1418` | **`+0.3050 / +0.4627`** | `59.5%` | `35.7%` | `23.8%` | `3.88` |
+  | `240k–269k` | `20_12_10` | `85/91` (**`93.4%`**) | **`1124.4`** | `+0.1762` | `+0.1707` | `+0.2754 / +0.3556` | `77.6%` | `58.8%` | **`43.5%`** | **`3.46`** |
+  | `240k–269k` | `10_12_10_orig` | `74/98` (`75.5%`) | `1051.6` | **`+0.1796`** | **`+0.1725`** | `+0.2473 / +0.3364` | **`87.8%`** | **`63.5%`** | `36.5%` | `3.88` |
+- **Verdict**:
+  - **Within-run (warmup exit transition `ep 285–300 → ep 301+`)**: **`Improved`** (`1k% 87.5% → 91.4%`, `xv_med +0.1125 → +0.1350`, `>=0.20: 9.5% → 34.4%`, `p90 +0.1784 → +0.3636`, new peak `+0.4627 m/s`, `5/6` seeds up, no immediate post-exit crash; still early post-exit).
+  - **Vs `20_12_10` (env-step aligned)**: **`Neutral on 200k–269k mean/peak speed, Behind on median/survival/loss & Eval @ Ep 300`** (`200k–269k` `xv_mean +0.1381` vs `+0.1340`, `max +0.4627` vs `+0.3556`, but `xv_med +0.1188` vs `+0.1263`, `1k% 81.5%` vs `91.3%`, `loss 3.88` vs `3.49`; `Eval @ Ep 300` med `1035.8` vs `1064.6`).
+  - **Vs `10_12_10_original`**: **`Behind on speed`**, confounded by `budget=[90.0]` vs `[110.0]`.
+- **Caveats / Confounders**:
+  - **Very early post-warmup (`d=[0,+12]`, `41` non-warmup rows)**: `budget` has only started ramping (`110 → 184.5` vs `20_12_10`'s `110 → 310` in its first 12 post-exit episodes); re-check once seeds pass `ep 350` (`budget > 300`).
+  - **Seed imbalance in `240k–269k`**: `26_12_20` has `{42:17, 43:9, 44:9, 45:0, 46:2, 47:9}` — missing `s45` and dominated by slowest seed `s42`.
+  - **Early vs late warmup exit**: `26_12_20` exited warmup at `ep 301–311` (`~0.11 m/s`, `r_ref` jumping straight to `1057`) vs `20_12_10` at `ep 601` (`~0.61 m/s`).
+
+### 2026-12-29 — Active Run `26_12_20` Post-Warmup Velocity Breakout & `Eval @ Ep 350` (`ep 312–369`, `/phase-6-boost`)
+- **Target Run**: `26_12_20` (active, post-`c0a6a20`, seeds 42–47, ep `368–369`, `291,985–317,621` env steps/seed, `2,212` JSONL rows: `1,253` actor, `959` disciple with `959/959` exact mirrors, `0` non-finite fields, `0` log warning/error/NaN/traceback/crash lines, `4.92 steps/s` mean per-seed active throughput [`29.52 steps/s` aggregate], `168` video JSONs through `ep_00350`).
+- **Baselines**: `20_12_10` (`budget=[110.0]` through ep 600, exited warmup ep `601`) and `10_12_10_original` (`budget=[90.0]`), strictly filtered to `role == "actor"`.
+- **Within-Run `26_12_20` Progression (`role == "actor"`, `steps == 1000`)**:
+  | Episode Bucket | `1k / n_act` (`1k%`) | `ret` med | `xv` med | `xv` mean | `p90` / `max` | `>= 0.20` | `>= 0.30` | `>= 0.40` | `>= 0.50` |
+  | :--- | ---: | ---: | ---: | ---: | :--- | ---: | ---: | ---: | ---: |
+  | `ep 281–300` | `51/60` (`85.0%`) | `1052.9` | `+0.1137` | `+0.1197` | `+0.1831 / +0.3935` | `9.8%` | `2.0%` | `0.0%` | `0.0%` |
+  | `ep 301–315` | `40/45` (`88.9%`) | `1082.2` | `+0.1350` | `+0.1605` | `+0.3138 / +0.4627` | `30.0%` | `12.5%` | `7.5%` | `0.0%` |
+  | `ep 316–330` | `39/45` (`86.7%`) | `1079.1` | `+0.1262` | `+0.1612` | `+0.3339 / +0.3833` | `33.3%` | `17.9%` | `0.0%` | `0.0%` |
+  | `ep 331–345` | `44/45` (**`97.8%`**) | **`1140.5`** | `+0.2203` | `+0.2140` | `+0.3661 / +0.4846` | `54.5%` | `18.2%` | `4.5%` | `0.0%` |
+  | **`ep 346–360`** | `34/45` (`75.6%`) | `1132.1` | **`+0.2506`** | **`+0.2422`** | **`+0.4126 / +0.5466`** | **`61.8%`** | **`38.2%`** | **`11.8%`** | **`2.9%`** |
+  | `ep 361–380` *(partial)* | `20/26` (`76.9%`) | `1099.6` | `+0.1969` | `+0.2070` | `+0.3756 / +0.4557` | `50.0%` | `25.0%` | `10.0%` | `0.0%` |
+- **First Sustained (`role == "actor"`, `steps == 1000`) Velocity Milestones**:
+  - `>= 0.40 m/s`: `26_12_20` at **`s43 ep 301` (`244,258` steps, `+0.4079 m/s`, `11` total hits)** vs `20_12_10` at `s42 ep 371` (`298,564` steps) → **~54k steps / 70 eps earlier**.
+  - `>= 0.50 m/s`: `26_12_20` at **`s47 ep 352` (`295,391` steps, `+0.5466 m/s`, `27.33 m`, `ret=1452.14`)** vs `20_12_10` at `s46 ep 494` (`380,729` steps) → **~85k steps / 142 eps earlier**.
+  - `10_12_10_original`: `0` hits for `>= 0.40` or `>= 0.50 m/s`.
+- **Step-Aligned `280k–320k` Env Steps (`role == "actor"`, `steps == 1000`)**:
+  | Run ID | `1k / n_act` (`1k%`) | `xv` med | `xv` mean | `p90` / `max` | `>= 0.30` | `>= 0.40` | `>= 0.50` | `ret` med | Balanced seed mean / med |
+  | :--- | ---: | ---: | ---: | :--- | ---: | ---: | ---: | ---: | :--- |
+  | **`26_12_20`** | `72/88` (`81.8%`) | **`+0.2189`** | **`+0.2249`** | **`+0.4125 / +0.5466`** | **`33.3%`** | **`11.1%`** | **`1.4%`** | `1115.2` | **`0.2296` / `0.2281`** |
+  | `20_12_10` | `111/128` (**`86.7%`**) | `+0.2121` | `+0.2180` | `+0.3437 / +0.4558` | `24.3%` | `2.7%` | `0.0%` | **`1155.2`** | `0.2178` / `0.2089` |
+  | `10_12_10_orig` | `84/108` (`77.8%`) | `+0.1610` | `+0.1624` | `+0.2539 / +0.3314` | `3.6%` | `0.0%` | `0.0%` | `1051.5` | `0.1602` / `0.1614` |
+- **`Eval @ Ep 350` & `ep_00350` Video Scenarios (`n=6` seeds each, all `steps_med = 1000`)**:
+  - `26_12_20` Score: med `1118.0`, mean **`1144.5`**, max **`1331.0`** (`Std-Ant` med **`1243.3`**, `OOD` med `1022.4`; median `291,920` steps) — `4/6` seeds hit `NEW BEST` (`s42 +1129.65`, `s45 +1030.53`, `s46 +1224.17`, `s47 +1331.05`).
+  - `20_12_10` Score: med **`1119.2`**, mean `1125.3`, max `1180.1` (`Std-Ant` med `1157.6`, `OOD` med **`1119.8`**; median `273,552` steps).
+  - Video JSONs (`ep_00350`, `xv_med / ret_med`):
+    - `harsh_random`: `26_12_20` **`+0.0683`** (`919.2`) vs `20_12_10` `+0.0296` (**`1003.7`**)
+    - `hexapod_6leg`: `26_12_20` **`+0.1423`** (`992.6`) vs `20_12_10` `+0.0823` (**`1034.2`**)
+    - `spider_longleg`: `26_12_20` **`+0.1336`** (`1030.5`) vs `20_12_10` `+0.1254` (**`1092.5`**)
+    - `standard_ant`: `26_12_20` `+0.1226` (`1032.5`) vs `20_12_10` **`+0.1927`** (**`1140.4`**)
+- **Verdict**:
+  - **Within-run & vs `10_12_10_original` (speed)**: **`Improved`** (sustained post-warmup velocity breakout peaking at `+0.5466 m/s`; `+0.058 to +0.069 m/s` ahead of `10_12_10_original` in `280k–320k`).
+  - **Vs `20_12_10`**: **`Inconclusive` (early tail-velocity edge, mixed/lagging return & OOD eval)** — earlier `>=0.40/0.50 m/s` hits and higher `280k–320k` `p90`/`max` and balanced seed means, plus higher video `xv_med` on 3/4 scenarios, but trails on `280k–320k` `1k%` (`81.8%` vs `86.7%`), `ret_med` (`1115.2` vs `1155.2`), `Eval @ Ep 350` OOD median (`1022.4` vs `1119.8`), and all 4 `ep_00350` video `return` medians.
+- **Caveats / Confounders (independently verified by `research` subagent)**:
+  - **Early warmup exit vs `c0a6a20` confound**: `26_12_20` already exited warmup (`ep 301–311`, `budget` ramping up to `782.11`) while `20_12_10` stayed `100%` warmup (`budget=110.0`) through `ep 600`.
+  - **Actor `budget` attribution**: On latest `role == "actor"` rows, **`seed_43`** (ep 368) has the lowest budget (`184.80`, lowest `last_ema_wr=0.4083`), **not** `seed_45` (`552.34` at ep 367; `seed_45`'s ep 368 `disciple` row mirrors `seed_43`).
+  - **`Eval @ Ep 350` step-budget mismatch**: `26_12_20` has **`+18,368` (`+6.7%`) more median env steps** at Ep 350 (`291,920` vs `273,552`).
+  - **Incomplete `280k–320k` window**: `26_12_20` has `n=88` (`n1k=72`, with `s45=7`, `s46=6`) vs `20_12_10`'s `n=128` (`n1k=111`).
+  - **Short-episode peak inflation**: Raw top velocities (`+1.16` to `+1.71 m/s`) are `24–63` step falls/lunges; only `steps == 1000` reflects sustained locomotion.
+
 ---
 
 ## 5. Anomalies, Regressions & Open Investigations
@@ -404,7 +552,7 @@ Append new entries here after each experiment or code/config change (never overw
 - **`10_12_10` survival & BRL reference collapse at high steps**: Despite reaching the highest tail velocity (`1.059 m/s`) and highest single-seed best score (`1737.5`), tail-20 survival dropped to `283.9` steps (vs `840.3` in `10_12_10_original` and `819.5` in `20_12_10`), `last_ema_wr` collapsed to `0.000–0.028`, and `last_r_ref` is `0.0` across all 6 seeds. Worth inspecting with `/phase-6-boost` (check episode logs around the drop and any config/reward shift during resume).
 - **`25_12_12` high survival, very low locomotion**: Tail-20 survival is `937.4` steps with high return (`952.4`), yet `x_velocity` is only `0.059 m/s` (`dist=2.35 m`) and `last_ema_wr` is `0.004–0.083`. Consistent with standing/low-movement policy in early-mid episodes (147–148 eps) or altered reward/exploration settings.
 - **Always filter `role == "actor"` for Arena statistical tests** (added 2026-12-26): `role == "disciple"` rows are exact mirrors of partner `actor` trajectories and will double-count H2/late-episode statistics if pooled.
-- **`26_12_20` post-`c0a6a20` status (active, ep 271–272)**: Healthy (`0` non-finite values, `0` log warnings/errors/NaN/Inf lines, `5.030 steps/s` active, `668/668` disciple mirrors). **Velocity accelerating**: `steps == 1000` `xv_med` rose `+0.1000 → +0.1241` (`>= 0.15 m/s`: `24.6% → 42.0%`, `max +0.3363`), and `26_12_20` swept all 4 `Ep 250` video scenarios vs `20_12_10` (e.g. `spider_longleg` `+0.2376 / 1161.7` vs `+0.0166 / 981.2`). **Still 100% warmup** (`1,630/1,630`, `budget=[110.0]`, `brl.warmup_episodes=300`), though 4/6 seeds (`43, 44, 46, 47`) just turned `r_ref > 0` (`44.8–125.4`). Re-check after `ep 301` when warmup exits (`seed_45`/`seed_46` also underrepresented in `200k–235k`).
+- **`26_12_20` post-`c0a6a20` status (active, ep 368–369)**: Healthy (`0` non-finite values, `0` log warnings/errors/NaN/Inf lines, `4.92 steps/s` mean per-seed active throughput, `959/959` disciple mirrors, `last_ema_wr` `0.408–0.598`). **Sustained post-warmup velocity breakout**: `ep 346–360` hit `xv_med +0.2506`, `p90 +0.4126`, and first sustained `>=0.50 m/s` (`s47 ep 352 +0.5466 m/s`, `27.33 m`, `ret=1452.14`) — ~85k steps / 142 episodes earlier than `20_12_10` (`>=0.40 m/s` hit ~54k steps / 70 episodes earlier). In `280k–320k` env steps, `26_12_20` edges `20_12_10` on balanced seed mean (`0.2296` vs `0.2178`) and `p90`/`max` (`+0.4125/+0.5466` vs `+0.3437/+0.4558`), while trailing on `1k%` (`81.8%` vs `86.7%`), `ret_med` (`1115.2` vs `1155.2`), and `Eval @ Ep 350` OOD median (`1022.4` vs `1119.8`). Watch `seed_43`'s low latest **actor** budget (`184.80` at ep 368, `last_ema_wr=0.4083`) and re-check once all 6 seeds pass `320k` steps / `Eval @ Ep 400`. *(Prior ep 311–312 note superseded by §4 2026-12-29 entry.)*
 - **`26_12_09` early progress & seed variance (stopped at ep 119–120)**: Through ep 99–100 (still 100% warmup), `26_12_09` reached the 1000-step median cap (`tail-20` `steps` `362.1 → 745.3`, `return` `289.5 → 666.5`, `loss_total` `6.91 → 6.17`), and the 4 seeds that completed `Eval @ Ep 100` jumped to `995.5–1042.0` (`Std-Ant` and `OOD` both near ~1000–1049). Forward locomotion remains near `0 m/s` (`tail-20` `dist=-0.24 m`, `xv=+0.015 m/s`), matching the typical early-warmup standing plateau seen in `20_12_10` (see §4 entry). Env-step skew persists (`seed_45`: `21,194` vs `seed_47`: `50,769`). Note: includes commit `2e18a52` (`tweak torque control`, already in workspace at launch before commit at `12:59:52`).
 
 ---
