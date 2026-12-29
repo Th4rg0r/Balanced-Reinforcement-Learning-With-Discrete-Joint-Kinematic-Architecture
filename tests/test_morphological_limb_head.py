@@ -1228,6 +1228,7 @@ def test_marginal_control_per_joint_peak_sep_and_torque_floor() -> None:
         torque_mu_val: torch.Tensor,
         action_mask: torch.Tensor | None = None,
         lambda_torque_floor: float = 0.0,
+        peak_probs_val: torch.Tensor | None = None,
     ) -> dict:
         orig_fn = actor.compute_log_prob_pre_tanh_and_entropy
 
@@ -1236,15 +1237,19 @@ def test_marginal_control_per_joint_peak_sep_and_torque_floor() -> None:
             n = z_t.shape[0]
             reg = actor._last_marginal_reg
             assert reg is not None
+            assert "peak_probs" in reg and reg["peak_probs"].shape == (n, M)
             am = angle_mu_val.unsqueeze(0).expand(n, -1, -1).clone().requires_grad_(True)
             tm = torque_mu_val.unsqueeze(0).expand(n, -1, -1).clone().requires_grad_(True)
-            actor._last_marginal_reg = {
+            new_reg = {
                 "angle_mu": am,
                 "torque_mu": tm,
                 "angle_std_mix": reg["angle_std_mix"],
                 "torque_std_mix": reg["torque_std_mix"],
                 "mask": reg["mask"],
             }
+            if peak_probs_val is not None:
+                new_reg["peak_probs"] = peak_probs_val.unsqueeze(0).expand(n, -1).clone()
+            actor._last_marginal_reg = new_reg
             return out
 
         actor.compute_log_prob_pre_tanh_and_entropy = _wrapped
@@ -1302,6 +1307,22 @@ def test_marginal_control_per_joint_peak_sep_and_torque_floor() -> None:
     )
     assert m_masked["loss_torque_floor"] == 0.0
 
+    # Case 5 (Option 2): Probability-weighted expected torque_mu floor catches a
+    # collapsed limb hiding behind a low-probability dummy high-torque peak.
+    trq_dummy_peak = torch.tensor([[0.5] * A, [-2.5] * A, [-2.5] * A])
+    p_dead_dummy = torch.tensor([0.01, 0.495, 0.495])
+    p_active_peak = torch.tensor([0.98, 0.01, 0.01])
+    m_dummy = _run_with_custom_params(
+        ang_sep, trq_dummy_peak, lambda_torque_floor=0.25, peak_probs_val=p_dead_dummy
+    )
+    m_active = _run_with_custom_params(
+        ang_sep, trq_dummy_peak, lambda_torque_floor=0.25, peak_probs_val=p_active_peak
+    )
+    # E_p[torque_mu] = 0.01*0.5 + 0.99*(-2.5) = -2.47 < -1.2 -> penalized
+    assert m_dummy["loss_torque_floor"] > 0.25
+    # E_p[torque_mu] = 0.98*0.5 + 0.02*(-2.5) = +0.44 > -1.2 -> 0 penalty
+    assert m_active["loss_torque_floor"] == 0.0
+
 
 def test_default_torque_mu_floor_is_raised_option_a() -> None:
     """Option A: default torque_mu_floor is -0.4 (~31% torque) in dataclass and YAML."""
@@ -1310,7 +1331,7 @@ def test_default_torque_mu_floor_is_raised_option_a() -> None:
     assert SystemConfig().la_mcts.torque_mu_floor == pytest.approx(-0.4)
     y_cfg = load_config("config/default_config.yaml")
     assert y_cfg.la_mcts.torque_mu_floor == pytest.approx(-0.4)
-    assert y_cfg.brl.warmup_episodes == 300
+    assert y_cfg.brl.warmup_episodes == 400
     assert y_cfg.brl.warmup_target_survival_steps == pytest.approx(900.0)
     assert y_cfg.run.arena_start_episode == 50
 

@@ -148,8 +148,8 @@ class ProceduralAntXMLGenerator:
                     f'quat="{qw:.6f} {qx:.6f} {qy:.6f} {qz:.6f}">'
                 )
 
-            # Asymmetric default foot friction matching Ant-v4 (1.9 left vs 0.9 right)
-            foot_friction = "1.9 0.1 0.1" if is_left else "0.9 0.1 0.1"
+            # Symmetric default foot friction matching official Gymnasium Ant-v5 (1.0 0.5 0.5)
+            foot_friction = "1.0 0.5 0.5"
 
             body_str = f"""
       {leg_body_open}

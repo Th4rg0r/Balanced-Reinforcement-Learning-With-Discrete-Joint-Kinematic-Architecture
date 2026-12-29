@@ -42,7 +42,7 @@ Phase 3 owns the three morphological MuJoCo environment packages, the Unitree Go
     - Ankle hinge: outward-orthogonal `axis=(-dy, dx, 0)`, `range="30 70"` (`+` always flexes foot DOWN `-z`).
     - Both joints: `armature="1" damping="1"`.
     - Both motors: `ctrllimited="true" ctrlrange="-1.0 1.0" gear="150"`.
-  - Asymmetric foot friction matching Ant-v4: `"1.9 0.1 0.1"` (left) vs `"0.9 0.1 0.1"` (right).
+  - Symmetric default foot friction matching official Gymnasium Ant-v5: `"1.0 0.5 0.5"` on all legs (fixed 2026-12-29 from asymmetric `"1.9 0.1 0.1"` left vs `"0.9 0.1 0.1"` right).
   - Includes a `32×32` `<hfield name="terrain" size="12 12 0.18 0.1"/>` at `pos="0 0 -0.001"`.
 
 ### 2.2 `ant_morph_env/wrapper.py` — `MorphologicalAntBRLWrapper`

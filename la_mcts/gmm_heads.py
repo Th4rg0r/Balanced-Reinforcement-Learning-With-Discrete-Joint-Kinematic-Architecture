@@ -1802,6 +1802,7 @@ class MultiPeakGMMActorHead(nn.Module):
             "torque_mu": torque_mu_flat,
             "angle_std_mix": angle_std_flat,
             "torque_std_mix": torque_std_flat,
+            "peak_probs": p_pk,
             "mask": mask_aligned,
         }
         return lp, total_ent, peak_ent, mean_std, mu_flat

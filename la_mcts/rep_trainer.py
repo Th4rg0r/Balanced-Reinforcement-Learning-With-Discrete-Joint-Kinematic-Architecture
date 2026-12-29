@@ -698,14 +698,21 @@ class ModelRepresentationTrainer(nn.Module):
             peak_mean_sep = torch.tensor(0.0, device=obs_seq.device, dtype=obs_seq.dtype)
             loss_peak_sep = torch.tensor(0.0, device=obs_seq.device, dtype=obs_seq.dtype)
 
-        # Annealed soft lower bound on per-joint max torque_mu (Option B):
-        # keeps at least one GMM peak per active joint above `torque_mu_floor` during early
-        # exploration so tanh(torque_mu) gradients do not vanish before multi-leg gaits emerge.
+        # Annealed soft lower bound on per-joint expected torque_mu (Option B):
+        # uses probability-weighted mean E_p[torque_mu] over GMM peaks so a collapsed limb
+        # cannot satisfy the floor with a low-probability dummy peak while executing near-zero
+        # torque. Falls back to max_peak if peak_probs is absent from marg_reg.
         if marg_reg is not None and float(lambda_torque_floor) > 0.0:
             marg_mask = marg_reg["mask"]
-            max_t_mu = marg_reg["torque_mu"].max(dim=1).values  # (N, A)
+            t_mu = marg_reg["torque_mu"]  # (N, M, A)
+            peak_probs = marg_reg.get("peak_probs")
+            if peak_probs is not None and peak_probs.shape[:2] == t_mu.shape[:2]:
+                p_norm = peak_probs / peak_probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                eff_t_mu = (p_norm.unsqueeze(-1) * t_mu).sum(dim=1)  # (N, A)
+            else:
+                eff_t_mu = t_mu.max(dim=1).values  # (N, A)
             t_floor_pen = (
-                F.relu(float(torque_mu_floor) - max_t_mu) * marg_mask
+                F.relu(float(torque_mu_floor) - eff_t_mu) * marg_mask
             ).sum() / marg_mask.sum().clamp_min(1.0)
             loss_torque_floor = float(lambda_torque_floor) * t_floor_pen
 

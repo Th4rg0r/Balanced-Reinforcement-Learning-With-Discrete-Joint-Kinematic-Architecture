@@ -1231,5 +1231,29 @@ def test_variable_leg_positions_shift_and_actor_18d_compatibility() -> None:
         env_on.close()
 
 
+def test_symmetric_benchmark_foot_friction() -> None:
+    """All leg geoms use symmetric Ant-v5 benchmark friction (1.0, 0.5, 0.5)."""
+    import mujoco
+    from ant_morph_env.xml_gen import ProceduralAntXMLGenerator
+
+    gen = ProceduralAntXMLGenerator()
+    for n_legs in (4, 6):
+        xml = gen.generate_xml(tweak_vector=np.zeros(12, dtype=np.float32), num_legs=n_legs)
+        model = mujoco.MjModel.from_xml_string(xml)
+        leg_geoms = []
+        for g_id in range(model.ngeom):
+            name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g_id) or ""
+            if any(name.startswith(prefix) for prefix in ("aux_", "leg_", "ankle_")):
+                leg_geoms.append((name, model.geom_friction[g_id].copy()))
+        assert len(leg_geoms) == 3 * n_legs
+        for name, fric in leg_geoms:
+            np.testing.assert_allclose(
+                fric,
+                np.array([1.0, 0.5, 0.5], dtype=np.float64),
+                atol=1e-6,
+                err_msg=f"{n_legs}-leg geom {name} friction mismatch: {fric}",
+            )
+
+
 
 
